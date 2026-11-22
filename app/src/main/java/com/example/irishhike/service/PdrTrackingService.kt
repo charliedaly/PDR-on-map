@@ -10,6 +10,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.SensorManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -46,6 +47,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.pow
 
 class PdrTrackingService : Service() {
 
@@ -89,7 +91,11 @@ class PdrTrackingService : Service() {
             }
         }
 
-        // Connect the chest-mount orientation from settings
+        // Connect Barometer altitude updates
+        stepDetector.onAltitudeChanged = { altitudeMeters, _ ->
+            ekfEngine.onAltitudeUpdate(altitudeMeters)
+        }
+
         stepDetector.mount = HikeRepository.hikeConfig.value.phoneMount
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -325,7 +331,6 @@ class PdrTrackingService : Service() {
 
         gpsHandlerThread = HandlerThread("GpsLocationThread").apply { start() }
 
-        // Ensure mount is loaded before starting sensor listener
         stepDetector.mount = HikeRepository.hikeConfig.value.phoneMount
         stepDetector.start()
 
@@ -415,9 +420,18 @@ class PdrTrackingService : Service() {
             return
         }
 
-        // Calibrate chest compass bias against GPS trajectory when walking forward
         if (location.hasSpeed() && location.speed > 0.8f && location.hasBearing()) {
             ekfEngine.onGpsHeadingUpdate(Math.toRadians(location.bearing.toDouble()))
+        }
+
+        // Calibrate barometric baseline with accurate 3D GPS fixes (accuracy <= 6m)
+        if (location.hasAltitude() && location.accuracy <= 6.0f) {
+            val gpsAlt = location.altitude.toFloat()
+            // Invert hypsometric formula to calibrate sea-level pressure baseline
+            val p0 = SensorManager.PRESSURE_STANDARD_ATMOSPHERE * (1.0f - (gpsAlt / 44330.0f)).pow(-5.255f)
+            if (p0 in 940f..1060f) {
+                stepDetector.seaLevelPressureHpa = p0
+            }
         }
 
         val ekfState = ekfEngine.onGpsFix(
@@ -443,7 +457,7 @@ class PdrTrackingService : Service() {
         serviceScope.launch {
             val gpsBreadcrumb = Breadcrumb(
                 id = breadcrumbIdSeq++,
-                location = Location(ekfState.position.value.x, ekfState.position.value.y),
+                location = Location(ekfState.position.value.x, ekfState.position.value.y, ekfState.altitudeMeters),
                 timestampMs = ekfState.timestampMs,
                 isGpsFix = true,
                 ekfState = ekfState
@@ -483,7 +497,7 @@ class PdrTrackingService : Service() {
 
                     val breadcrumb = Breadcrumb(
                         id = breadcrumbIdSeq++,
-                        location = Location(ekfState.position.value.x, ekfState.position.value.y),
+                        location = Location(ekfState.position.value.x, ekfState.position.value.y, ekfState.altitudeMeters),
                         timestampMs = ekfState.timestampMs,
                         isGpsFix = false,
                         ekfState = ekfState

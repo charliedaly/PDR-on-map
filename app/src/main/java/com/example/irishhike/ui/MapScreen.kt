@@ -55,10 +55,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -72,6 +70,7 @@ import com.example.irishhike.config.BreadcrumbColorMode
 import com.example.irishhike.config.BreadcrumbConfig
 import com.example.irishhike.config.HikeConfig
 import com.example.irishhike.config.MapConfig
+import com.example.irishhike.config.NavigationPreset
 import com.example.irishhike.config.PhoneMount
 import com.example.irishhike.data.EkfState
 import com.example.irishhike.model.Breadcrumb
@@ -79,6 +78,11 @@ import com.example.irishhike.model.Leg
 import com.example.irishhike.model.Location
 import com.example.irishhike.model.Route
 import com.example.irishhike.model.Waypoint
+import com.example.irishhike.ui.map.MapCamera
+import com.example.irishhike.ui.map.MapLayerDrawers.drawGridlinesLayer
+import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
+import com.example.irishhike.ui.map.MapLayerDrawers.drawRouteLegsLayer
+import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
 import com.example.irishhike.util.OsmTileManager
 import com.example.irishhike.util.TileDownloadManifest
@@ -88,13 +92,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.ceil
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.hypot
-import kotlin.math.log10
 import kotlin.math.pow
-import kotlin.math.round
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -412,337 +412,58 @@ fun MapScreen(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             if (OsmTileManager.tileCacheVersion.intValue < 0) return@Canvas
-            val widthPx = size.width
-            val heightPx = size.height
 
-            val spanX = (viewportTracker.maxX - viewportTracker.minX).coerceAtLeast(1.0)
-            val spanY = (viewportTracker.maxY - viewportTracker.minY).coerceAtLeast(1.0)
-
-            val scaleX = (widthPx * 0.90f) / spanX.toFloat()
-            val scaleY = (heightPx * 0.90f) / spanY.toFloat()
-            val baseScale = minOf(scaleX, scaleY)
-
-            val originCx = widthPx / 2f
-            val originCy = heightPx / 2f
-
-            val centerX = (viewportTracker.minX + viewportTracker.maxX) / 2.0
-            val centerY = (viewportTracker.minY + viewportTracker.maxY) / 2.0
-
-            val legStart = activeLeg?.start
-            val legTarget = activeLeg?.target
-            val prevStart = previousLegState?.start
-            val prevTarget = previousLegState?.target
-
-            val interpStartX = if (transitionProgress < 1.0f && prevStart != null && legStart != null) {
-                prevStart.x + transitionProgress * (legStart.x - prevStart.x)
-            } else legStart?.x ?: 0.0
-
-            val interpStartY = if (transitionProgress < 1.0f && prevStart != null && legStart != null) {
-                prevStart.y + transitionProgress * (legStart.y - prevStart.y)
-            } else legStart?.y ?: 0.0
-
-            val interpTargetX = if (transitionProgress < 1.0f && prevTarget != null && legTarget != null) {
-                prevTarget.x + transitionProgress * (legTarget.x - prevTarget.x)
-            } else legTarget?.x ?: 1.0
-
-            val interpTargetY = if (transitionProgress < 1.0f && prevTarget != null && legTarget != null) {
-                prevTarget.y + transitionProgress * (legTarget.y - prevTarget.y)
-            } else legTarget?.y ?: 1.0
-
-            val legDx = interpTargetX - interpStartX
-            val legDy = interpTargetY - interpStartY
-            val legLen = hypot(legDx, legDy).coerceAtLeast(1.0)
-            val ux = legDx / legLen
-            val uy = legDy / legLen
-            val vx = uy
-            val vy = -ux
-
-            val currentScale: Double = if (isLegView && legStart != null) {
-                ((minOf(widthPx, heightPx) / (legLen * 1.35)) * zoomScale).toDouble()
-            } else {
-                (baseScale * zoomScale).toDouble()
-            }
-
-            fun toCanvasOffset(xMeters: Double, yMeters: Double): Offset {
-                if (isLegView && legStart != null) {
-                    val apx = xMeters - interpStartX
-                    val apy = yMeters - interpStartY
-
-                    val progress = apx * ux + apy * uy
-                    val offset = apx * vx + apy * vy
-
-                    val spanYLeg = legLen * 1.35
-                    val spanXLeg = spanYLeg * (widthPx / heightPx).coerceIn(0.5f, 2.0f)
-                    val scaleLeg = minOf(widthPx / spanXLeg, heightPx / spanYLeg) * zoomScale
-
-                    val cx = originCx + (offset * scaleLeg).toFloat() + panOffset.x
-                    val shiftY = legLen * 0.10
-                    val cy = (originCy + ((spanYLeg / 2.0) - progress - shiftY) * scaleLeg + panOffset.y).toFloat()
-
-                    return Offset(cx, cy)
-                } else {
-                    val cx = originCx + ((xMeters - centerX) * currentScale).toFloat() + panOffset.x
-                    val cy = originCy - ((yMeters - centerY) * currentScale).toFloat() + panOffset.y
-                    return Offset(cx, cy)
-                }
-            }
-
-            // Visible bounding box: In Leg View, centers on active leg using diagonal screen radius
-            val (minVisX, maxVisX, minVisY, maxVisY) = if (isLegView && legStart != null) {
-                val legMidX = (interpStartX + interpTargetX) / 2.0
-                val legMidY = (interpStartY + interpTargetY) / 2.0
-                val diagMeters = (hypot(widthPx.toDouble(), heightPx.toDouble()) / currentScale) / 2.0 + 400.0
-                arrayOf(
-                    legMidX - diagMeters,
-                    legMidX + diagMeters,
-                    legMidY - diagMeters,
-                    legMidY + diagMeters
+            // Construct unified camera
+            val camera = MapCamera(
+                widthPx = size.width,
+                heightPx = size.height,
+                zoomScale = zoomScale,
+                panOffset = panOffset,
+                isLegView = isLegView,
+                activeLeg = activeLeg,
+                previousLeg = previousLegState,
+                transitionProgress = transitionProgress,
+                baseBounds = MetricBounds(
+                    minX = viewportTracker.minX,
+                    maxX = viewportTracker.maxX,
+                    minY = viewportTracker.minY,
+                    maxY = viewportTracker.maxY
                 )
-            } else {
-                val leftMeters = centerX + (0f - originCx - panOffset.x) / currentScale
-                val rightMeters = centerX + (widthPx - originCx - panOffset.x) / currentScale
-                val topMeters = centerY - (0f - originCy - panOffset.y) / currentScale
-                val bottomMeters = centerY - (heightPx - originCy - panOffset.y) / currentScale
-                val margin = 50.0 / currentScale
-                arrayOf(
-                    minOf(leftMeters, rightMeters) - margin,
-                    maxOf(leftMeters, rightMeters) + margin,
-                    minOf(topMeters, bottomMeters) - margin,
-                    maxOf(topMeters, bottomMeters) + margin
+            )
+
+            // 1. Draw OSM Offline Background Tiles Layer
+            if (mapConfig.showOsmBackground) {
+                drawOsmTilesLayer(
+                    camera = camera,
+                    context = context,
+                    sharedTilePaint = sharedTilePaint,
+                    sharedPolyMatrix = sharedPolyMatrix,
+                    sharedSrcPoly = sharedSrcPoly,
+                    sharedDstPoly = sharedDstPoly
                 )
             }
 
-            // Canvas pixel margins for screen-space culling
-            val screenMarginPx = 60f
-            val minPx = -screenMarginPx
-            val maxPx = widthPx + screenMarginPx
-            val minPy = -screenMarginPx
-            val maxPy = heightPx + screenMarginPx
+            // 2. Draw Metric Gridlines Layer
+            drawGridlinesLayer(
+                camera = camera,
+                textMeasurer = textMeasurer,
+                show1kmGrid = show1kmGrid,
+                show100mGrid = show100mGrid
+            )
 
-            if (currentScale > 0.0) {
-                if (mapConfig.showOsmBackground) {
-                    try {
-                        val autoZoom = round(kotlin.math.log2(93113.0 * currentScale)).toInt().coerceIn(8, 17)
-                        val baseZoom = autoZoom.coerceAtMost(14)
-
-                        val drawSingleTile: (com.example.irishhike.util.MetricTileCorners, Boolean) -> Unit = { tile, fromCacheOnly ->
-                            val corners = OsmTileManager.getTileCorners(tile.zoom, tile.tileX, tile.tileY)
-
-                            val pNW = toCanvasOffset(corners.nwMetric.x, corners.nwMetric.y)
-                            val pNE = toCanvasOffset(corners.neMetric.x, corners.neMetric.y)
-                            val pSE = toCanvasOffset(corners.seMetric.x, corners.seMetric.y)
-                            val pSW = toCanvasOffset(corners.swMetric.x, corners.swMetric.y)
-
-                            if (pNW.x.isFinite() && pNW.y.isFinite() &&
-                                pNE.x.isFinite() && pNE.y.isFinite() &&
-                                pSE.x.isFinite() && pSE.y.isFinite() &&
-                                pSW.x.isFinite() && pSW.y.isFinite()) {
-
-                                sharedDstPoly[0] = pNW.x; sharedDstPoly[1] = pNW.y
-                                sharedDstPoly[2] = pNE.x; sharedDstPoly[3] = pNE.y
-                                sharedDstPoly[4] = pSE.x; sharedDstPoly[5] = pSE.y
-                                sharedDstPoly[6] = pSW.x; sharedDstPoly[7] = pSW.y
-
-                                sharedPolyMatrix.reset()
-                                if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {
-                                    val tileImageBitmap = if (fromCacheOnly) {
-                                        OsmTileManager.getTileBitmapFromCacheOnly(context, tile.zoom, tile.tileX, tile.tileY)
-                                    } else {
-                                        OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY)
-                                    }
-
-                                    if (tileImageBitmap != null) {
-                                        val androidBitmap = tileImageBitmap.asAndroidBitmap()
-                                        if (!androidBitmap.isRecycled) {
-                                            drawContext.canvas.nativeCanvas.save()
-                                            drawContext.canvas.nativeCanvas.concat(sharedPolyMatrix)
-                                            drawContext.canvas.nativeCanvas.drawBitmap(androidBitmap, 0f, 0f, sharedTilePaint)
-                                            drawContext.canvas.nativeCanvas.restore()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        val baseTiles = OsmTileManager.getTilesForArea(
-                            minX = minVisX - 500.0, maxX = maxVisX + 500.0, minY = minVisY - 500.0, maxY = maxVisY + 500.0, zoom = baseZoom
-                        )
-                        for (tile in baseTiles) {
-                            drawSingleTile(tile, false)
-                        }
-
-                        if (autoZoom > 14) {
-                            val highResTiles = OsmTileManager.getTilesForArea(
-                                minX = minVisX - 200.0, maxX = maxVisX + 200.0, minY = minVisY - 200.0, maxY = maxVisY + 200.0, zoom = autoZoom
-                            )
-                            for (tile in highResTiles) {
-                                drawSingleTile(tile, true)
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                val curSpanX = (maxVisX - minVisX).coerceAtLeast(1.0)
-                val curSpanY = (maxVisY - minVisY).coerceAtLeast(1.0)
-                val maxSpan = maxOf(curSpanX, curSpanY)
-                val minSpan = minOf(curSpanX, curSpanY)
-
-                val minMajorStepRequired = maxSpan / 5.0
-                val maxMajorStepAllowed = (minSpan / 2.0) * 10.0
-
-                var powerK = ceil(log10(minMajorStepRequired.coerceAtLeast(1.0))).toInt()
-                if (10.0.pow(powerK.toDouble()) > maxMajorStepAllowed && powerK > 0) {
-                    powerK--
-                }
-
-                val clampedPowerK = powerK.coerceIn(0, 5)
-                val majorStep = 10.0.pow(clampedPowerK.toDouble()).toInt().coerceAtLeast(1)
-                val minorStep = (majorStep / 10).coerceAtLeast(1)
-
-                if (show100mGrid) {
-                    val minorSpacingPx = minorStep * currentScale
-                    if (minorSpacingPx >= 3.0) {
-                        val startMinorX = (floor(minVisX / minorStep) * minorStep).toInt()
-                        val endMinorX = (ceil(maxVisX / minorStep) * minorStep).toInt()
-
-                        for (xM in startMinorX..endMinorX step minorStep) {
-                            if (xM % majorStep == 0) continue
-                            val p1 = toCanvasOffset(xM.toDouble(), minVisY)
-                            val p2 = toCanvasOffset(xM.toDouble(), maxVisY)
-                            drawLine(
-                                color = Color(0xFF38BDF8).copy(alpha = 0.28f),
-                                start = p1,
-                                end = p2,
-                                strokeWidth = 1.0f
-                            )
-                        }
-
-                        val startMinorY = (floor(minVisY / minorStep) * minorStep).toInt()
-                        val endMinorY = (ceil(maxVisY / minorStep) * minorStep).toInt()
-
-                        for (yM in startMinorY..endMinorY step minorStep) {
-                            if (yM % majorStep == 0) continue
-                            val p1 = toCanvasOffset(minVisX, yM.toDouble())
-                            val p2 = toCanvasOffset(maxVisX, yM.toDouble())
-                            drawLine(
-                                color = Color(0xFF38BDF8).copy(alpha = 0.28f),
-                                start = p1,
-                                end = p2,
-                                strokeWidth = 1.0f
-                            )
-                        }
-                    }
-                }
-
-                if (show1kmGrid) {
-                    val startMajorX = (floor(minVisX / majorStep) * majorStep).toInt()
-                    val endMajorX = (ceil(maxVisX / majorStep) * majorStep).toInt()
-
-                    for (xM in startMajorX..endMajorX step majorStep) {
-                        val p1 = toCanvasOffset(xM.toDouble(), minVisY)
-                        val p2 = toCanvasOffset(xM.toDouble(), maxVisY)
-                        drawLine(
-                            color = Color(0xFF00E5FF).copy(alpha = 0.70f),
-                            start = p1,
-                            end = p2,
-                            strokeWidth = 2.0f
-                        )
-
-                        val labelStr = formatGridLabel(xM, clampedPowerK)
-                        val textResult = textMeasurer.measure(
-                            text = labelStr,
-                            style = TextStyle(color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        )
-                        val textWidth = textResult.size.width.toFloat()
-                        val textHeight = textResult.size.height.toFloat()
-
-                        if (p1.x >= textWidth + 8f && p1.x <= widthPx - 8f) {
-                            val labelX = p1.x - textWidth - 4f
-                            val labelY = heightPx - textHeight - 12f
-
-                            drawRect(
-                                color = Color.Black.copy(alpha = 0.60f),
-                                topLeft = Offset(labelX - 3f, labelY - 2f),
-                                size = Size(textWidth + 6f, textHeight + 4f)
-                            )
-                            drawText(
-                                textLayoutResult = textResult,
-                                topLeft = Offset(labelX, labelY)
-                            )
-                        }
-                    }
-
-                    val startMajorY = (floor(minVisY / majorStep) * majorStep).toInt()
-                    val endMajorY = (ceil(maxVisY / majorStep) * majorStep).toInt()
-
-                    for (yM in startMajorY..endMajorY step majorStep) {
-                        val p1 = toCanvasOffset(minVisX, yM.toDouble())
-                        val p2 = toCanvasOffset(maxVisX, yM.toDouble())
-                        drawLine(
-                            color = Color(0xFF00E5FF).copy(alpha = 0.70f),
-                            start = p1,
-                            end = p2,
-                            strokeWidth = 2.0f
-                        )
-
-                        val labelStr = formatGridLabel(yM, clampedPowerK)
-                        val textResult = textMeasurer.measure(
-                            text = labelStr,
-                            style = TextStyle(color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        )
-                        val textWidth = textResult.size.width.toFloat()
-                        val textHeight = textResult.size.height.toFloat()
-
-                        if (p1.y >= textHeight + 8f && p1.y <= heightPx - textHeight - 24f) {
-                            val labelX = 12f
-                            val labelY = p1.y - textHeight - 2f
-
-                            drawRect(
-                                color = Color.Black.copy(alpha = 0.60f),
-                                topLeft = Offset(labelX - 3f, labelY - 2f),
-                                size = Size(textWidth + 6f, textHeight + 4f)
-                            )
-                            drawText(
-                                textLayoutResult = textResult,
-                                topLeft = Offset(labelX, labelY)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Draw route legs (connected waypoints)
-            route?.legs?.forEach { leg ->
-                val startOffset = toCanvasOffset(leg.start.x, leg.start.y)
-                val targetOffset = toCanvasOffset(leg.target.x, leg.target.y)
-
-                // Screen-space culling: skip only if both points are far off-screen
-                if ((startOffset.x < minPx && targetOffset.x < minPx) ||
-                    (startOffset.x > maxPx && targetOffset.x > maxPx) ||
-                    (startOffset.y < minPy && targetOffset.y < minPy) ||
-                    (startOffset.y > maxPy && targetOffset.y > maxPy)) {
-                    return@forEach
-                }
-
-                val isCurrentActiveLeg = (leg == activeLeg)
-                val legColor = if (isCurrentActiveLeg) Color(0xFFFFD700) else Color(0xFF38BDF8)
-                val strokeW = if (isCurrentActiveLeg) 5.0f else 3.0f
-
-                drawLine(
-                    color = legColor,
-                    start = startOffset,
-                    end = targetOffset,
-                    strokeWidth = strokeW * zoomScale.coerceIn(0.5f, 3f)
+            // 3. Draw Route Lines Layer
+            if (route != null) {
+                drawRouteLegsLayer(
+                    camera = camera,
+                    legs = route.legs,
+                    activeLeg = activeLeg
                 )
             }
 
-            // Draw waypoints
+            // 4. Draw Waypoint Markers & Labels
             route?.waypoints?.forEach { wp ->
-                val center = toCanvasOffset(wp.x, wp.y)
-                // Screen-space culling
-                if (center.x < minPx || center.x > maxPx || center.y < minPy || center.y > maxPy) {
-                    return@forEach
-                }
+                val center = camera.toScreenOffset(wp.x, wp.y)
+                if (!camera.isScreenVisible(center, 40f)) return@forEach
 
                 val isTarget = (wp == currentTargetWaypoint)
                 val wpColor = if (isTarget) Color(0xFFFF3333) else Color(0xFF38BDF8)
@@ -803,21 +524,19 @@ fun MapScreen(
                 }
             }
 
-            // Screen-space breadcrumb culling: Guarantees breadcrumbs are rendered
-            // in both Map View and rotated Leg View regardless of coordinate offset
+            // 5. Draw Breadcrumbs Trail
             val renderBreadcrumbs = mutableListOf<Breadcrumb>()
             val offsetsList = mutableListOf<Offset>()
             var lastPx = -9999f
             var lastPy = -9999f
 
             for (bc in validBreadcrumbs) {
-                val offset = toCanvasOffset(bc.location.x, bc.location.y)
-                if (offset.x < minPx || offset.x > maxPx || offset.y < minPy || offset.y > maxPy) {
-                    continue
-                }
+                val offset = camera.toScreenOffset(bc.location.x, bc.location.y)
+                if (!camera.isScreenVisible(offset)) continue
+
                 val dx = offset.x - lastPx
                 val dy = offset.y - lastPy
-                if (dx * dx + dy * dy >= 4.0f) { // 2px threshold downsampling
+                if (dx * dx + dy * dy >= 4.0f) {
                     renderBreadcrumbs.add(bc)
                     offsetsList.add(offset)
                     lastPx = offset.x
@@ -825,7 +544,6 @@ fun MapScreen(
                 }
             }
 
-            // Draw Breadcrumbs
             if (breadcrumbConfig.showBreadcrumbs && renderBreadcrumbs.isNotEmpty()) {
                 val totalCount = renderBreadcrumbs.size.toFloat()
                 val speedRange = (maxSpeed - minSpeed).toFloat().coerceAtLeast(0.001f)
@@ -858,10 +576,8 @@ fun MapScreen(
                     }
 
                     val alpha = if (breadcrumbConfig.fadeWithAge) (0.2f + 0.8f * (i / totalCount)) else 1.0f
-                    val finalColor = color.copy(alpha = color.alpha * alpha)
-
                     drawLine(
-                        color = finalColor,
+                        color = color.copy(alpha = color.alpha * alpha),
                         start = p1,
                         end = p2,
                         strokeWidth = lineStroke
@@ -887,7 +603,7 @@ fun MapScreen(
                     val finalColor = color.copy(alpha = color.alpha * alphaMultiplier)
 
                     if (breadcrumbConfig.showAccuracyCircles && bc.ekfState != null) {
-                        val accRadiusPx = (sqrt(bc.ekfState.position.variance) * currentScale).toFloat().coerceIn(4f, 80f)
+                        val accRadiusPx = (sqrt(bc.ekfState.position.variance) * camera.currentScale).toFloat().coerceIn(4f, 80f)
                         drawCircle(
                             color = finalColor.copy(alpha = 0.35f * alphaMultiplier),
                             radius = accRadiusPx,
@@ -904,13 +620,11 @@ fun MapScreen(
                 }
             }
 
-            // Draw Stationary Rest Stops
+            // 6. Draw Stationary Rest Stops
             if (breadcrumbConfig.showStationaryStops && mergedStationaryStops.isNotEmpty()) {
                 for (stop in mergedStationaryStops) {
-                    val stopCenter = toCanvasOffset(stop.x, stop.y)
-                    if (stopCenter.x < minPx || stopCenter.x > maxPx || stopCenter.y < minPy || stopCenter.y > maxPy) {
-                        continue
-                    }
+                    val stopCenter = camera.toScreenOffset(stop.x, stop.y)
+                    if (!camera.isScreenVisible(stopCenter)) continue
 
                     val durationMin = stop.durationSec / 60
                     val durationSecRem = stop.durationSec % 60
@@ -932,11 +646,7 @@ fun MapScreen(
                     val labelText = "Stopped $timeText"
                     val textResult = textMeasurer.measure(
                         text = labelText,
-                        style = TextStyle(
-                            color = Color(0xFFFFD700),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        style = TextStyle(color = Color(0xFFFFD700), fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     )
 
                     val labelX = stopCenter.x - textResult.size.width / 2f
@@ -945,24 +655,17 @@ fun MapScreen(
                     drawRect(
                         color = Color.Black.copy(alpha = 0.65f),
                         topLeft = Offset(labelX - 4f, labelY - 2f),
-                        size = Size(
-                            textResult.size.width + 8f,
-                            textResult.size.height + 4f
-                        )
+                        size = Size(textResult.size.width + 8f, textResult.size.height + 4f)
                     )
-
-                    drawText(
-                        textLayoutResult = textResult,
-                        topLeft = Offset(labelX, labelY)
-                    )
+                    drawText(textResult, topLeft = Offset(labelX, labelY))
                 }
             }
 
-            // Draw current active EKF position indicator
+            // 7. Draw Hiker Position, Uncertainty Halo & Heading Wedge
             if (activeEkfState.isInitializedWithGps) {
                 val activePos = activeEkfState.position.value
-                val currentCenter = toCanvasOffset(activePos.x, activePos.y)
-                val currentRadiusPx = if (isLegView) 12f else (sqrt(activeEkfState.position.variance) * currentScale).toFloat().coerceIn(6f, 60f)
+                val currentCenter = camera.toScreenOffset(activePos.x, activePos.y)
+                val currentRadiusPx = if (isLegView) 12f else (sqrt(activeEkfState.position.variance) * camera.currentScale).toFloat().coerceIn(6f, 60f)
 
                 drawCircle(
                     color = Color(0xFFFFD700).copy(alpha = 0.25f),
@@ -994,10 +697,7 @@ fun MapScreen(
                     lineTo(rightX, rightY)
                     close()
                 }
-                drawPath(
-                    path = wedgePath,
-                    color = Color(0xFFFFD700).copy(alpha = 0.3f)
-                )
+                drawPath(wedgePath, color = Color(0xFFFFD700).copy(alpha = 0.3f))
 
                 val arrowTipX = currentCenter.x + (arrowLengthPx * sin(effectiveBearing)).toFloat()
                 val arrowTipY = currentCenter.y - (arrowLengthPx * cos(effectiveBearing)).toFloat()
@@ -1008,20 +708,15 @@ fun MapScreen(
                     end = Offset(arrowTipX, arrowTipY),
                     strokeWidth = 5f
                 )
-
-                drawCircle(
-                    color = Color(0xFFFFD700),
-                    radius = 6f,
-                    center = currentCenter
-                )
+                drawCircle(color = Color(0xFFFFD700), radius = 6f, center = currentCenter)
             }
 
-            // Draw direct line from current hiker position to target waypoint
+            // 8. Draw Line to Target Waypoint
             val activeTarget = currentTargetWaypoint ?: activeLeg?.target ?: route?.legs?.firstOrNull()?.target
             if (activeEkfState.isInitializedWithGps && activeTarget != null) {
                 val activePos = activeEkfState.position.value
-                val hikerOffset = toCanvasOffset(activePos.x, activePos.y)
-                val targetOffset = toCanvasOffset(activeTarget.x, activeTarget.y)
+                val hikerOffset = camera.toScreenOffset(activePos.x, activePos.y)
+                val targetOffset = camera.toScreenOffset(activeTarget.x, activeTarget.y)
 
                 drawLine(
                     color = Color(0xFFFFB300),
@@ -1032,29 +727,18 @@ fun MapScreen(
                 )
             }
 
-            // Zoom Indicator Gauge
-            if (currentScale > 0.0) {
-                val minGaugeZoom = 10.0f
-                val maxTileZoom = 17.0f
-                val maxOverzoom = 20.0f
-
-                val continuousZoom = (kotlin.math.log2(93113.0 * currentScale)).toFloat()
-
+            // 9. Zoom Gauge & Scale Bar
+            if (camera.currentScale > 0.0) {
+                val continuousZoom = (kotlin.math.log2(93113.0 * camera.currentScale)).toFloat()
                 val gaugeHeightPx = 110f
-                val gaugeBottomY = heightPx - 58.dp.toPx()
+                val gaugeBottomY = size.height - 58.dp.toPx()
                 val gaugeTopY = gaugeBottomY - gaugeHeightPx
-                val gaugeX = widthPx - 10.dp.toPx()
+                val gaugeX = size.width - 10.dp.toPx()
 
                 fun zoomToGaugeY(z: Float): Float {
-                    val clamped = z.coerceIn(minGaugeZoom, maxOverzoom)
-                    val fraction = (clamped - minGaugeZoom) / (maxOverzoom - minGaugeZoom)
-                    return gaugeBottomY - fraction * gaugeHeightPx
+                    val clamped = z.coerceIn(10f, 20f)
+                    return gaugeBottomY - ((clamped - 10f) / 10f) * gaugeHeightPx
                 }
-
-                val y10 = zoomToGaugeY(10f)
-                val y17 = zoomToGaugeY(17f)
-                val y20 = zoomToGaugeY(20f)
-                val yCurrent = zoomToGaugeY(continuousZoom)
 
                 drawRoundRect(
                     color = Color(0xCC0F172A),
@@ -1063,150 +747,85 @@ fun MapScreen(
                     cornerRadius = CornerRadius(6f, 6f)
                 )
 
+                // Fixed: Explicit parameter names used for drawLine
                 drawLine(
                     color = Color(0xFF38BDF8),
-                    start = Offset(gaugeX, y10),
-                    end = Offset(gaugeX, y17),
+                    start = Offset(gaugeX, zoomToGaugeY(10f)),
+                    end = Offset(gaugeX, zoomToGaugeY(17f)),
                     strokeWidth = 2.5f
                 )
-
                 drawLine(
                     color = Color(0xFFFBBF24),
-                    start = Offset(gaugeX, y17),
-                    end = Offset(gaugeX, y20),
+                    start = Offset(gaugeX, zoomToGaugeY(17f)),
+                    end = Offset(gaugeX, zoomToGaugeY(20f)),
                     strokeWidth = 2.5f,
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 3f), 0f)
                 )
 
-                drawLine(
-                    color = Color(0xFF94A3B8),
-                    start = Offset(gaugeX - 6f, y10),
-                    end = Offset(gaugeX, y10),
-                    strokeWidth = 2.0f
-                )
-                val text10 = textMeasurer.measure(
-                    text = "10",
-                    style = TextStyle(
-                        color = Color(0xFF94A3B8),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                )
-                drawText(
-                    textLayoutResult = text10,
-                    topLeft = Offset(gaugeX - 8f - text10.size.width, y10 - text10.size.height / 2f)
-                )
-
-                drawLine(
-                    color = Color(0xFF38BDF8),
-                    start = Offset(gaugeX - 6f, y17),
-                    end = Offset(gaugeX, y17),
-                    strokeWidth = 2.0f
-                )
-                val text17 = textMeasurer.measure(
-                    text = "17",
-                    style = TextStyle(
-                        color = Color(0xFF38BDF8),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                )
-                drawText(
-                    textLayoutResult = text17,
-                    topLeft = Offset(gaugeX - 8f - text17.size.width, y17 - text17.size.height / 2f)
-                )
-
                 val arrowPath = Path().apply {
-                    moveTo(gaugeX + 3f, yCurrent)
-                    lineTo(gaugeX + 9f, yCurrent - 4.5f)
-                    lineTo(gaugeX + 9f, yCurrent + 4.5f)
+                    val yC = zoomToGaugeY(continuousZoom)
+                    moveTo(gaugeX + 3f, yC)
+                    lineTo(gaugeX + 9f, yC - 4.5f)
+                    lineTo(gaugeX + 9f, yC + 4.5f)
                     close()
                 }
                 drawPath(arrowPath, color = Color(0xFFFBBF24))
 
-                // Map Scale Bar (Lower Left)
-                if (currentScale > 0.0) {
-                    val screenWidthMeters = widthPx / currentScale
-                    val targetMeters = screenWidthMeters / 5.0
+                // Scale bar
+                val screenWidthMeters = size.width / camera.currentScale
+                val targetMeters = screenWidthMeters / 5.0
+                val powerK = kotlin.math.ceil(kotlin.math.log10(screenWidthMeters / 5.0)).toInt()
+                val minorGridMeters = 10.0.pow(powerK) / 10.0
+                val chosenMeters = listOf(1.0 * minorGridMeters, 5.0 * minorGridMeters, 10.0 * minorGridMeters)
+                    .minByOrNull { kotlin.math.abs(it - targetMeters) } ?: (5.0 * minorGridMeters)
 
-                    val powerK = kotlin.math.ceil(kotlin.math.log10(screenWidthMeters / 5.0)).toInt()
-                    val majorGridMeters = 10.0.pow(powerK)
-                    val minorGridMeters = majorGridMeters / 10.0
-
-                    val candidate1 = 1.0 * minorGridMeters
-                    val candidate5 = 5.0 * minorGridMeters
-                    val candidate10 = 10.0 * minorGridMeters
-
-                    val chosenMeters = listOf(candidate1, candidate5, candidate10)
-                        .minByOrNull { kotlin.math.abs(it - targetMeters) } ?: candidate5
-
-                    val barWidthPx = (chosenMeters * currentScale).toFloat()
-
-                    val scaleText = if (chosenMeters >= 1000.0) {
-                        val km = chosenMeters / 1000.0
-                        if (km % 1.0 == 0.0) "${km.toInt()} km" else String.format(Locale.US, "%.1f km", km)
-                    } else {
-                        "${chosenMeters.toInt()} m"
-                    }
-
-                    val scaleLeftX = 14.dp.toPx()
-                    val scaleRightX = scaleLeftX + barWidthPx
-                    val scaleBaselineY = heightPx - 46.dp.toPx()
-
-                    val scaleTextResult = textMeasurer.measure(
-                        text = scaleText,
-                        style = TextStyle(
-                            color = Color.White,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    )
-
-                    val bgPadding = 6.dp.toPx()
-                    val bgTop = scaleBaselineY - scaleTextResult.size.height - 4f
-                    val bgHeight = scaleTextResult.size.height + 12.dp.toPx()
-                    drawRoundRect(
-                        color = Color(0xCC0F172A),
-                        topLeft = Offset(scaleLeftX - bgPadding, bgTop - 2f),
-                        size = Size(barWidthPx + bgPadding * 2f, bgHeight),
-                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                    )
-
-                    val textX = scaleLeftX + (barWidthPx - scaleTextResult.size.width) / 2f
-                    val textY = scaleBaselineY - scaleTextResult.size.height - 2f
-                    drawText(
-                        textLayoutResult = scaleTextResult,
-                        topLeft = Offset(textX, textY)
-                    )
-
-                    drawLine(
-                        color = Color.White,
-                        start = Offset(scaleLeftX, scaleBaselineY),
-                        end = Offset(scaleRightX, scaleBaselineY),
-                        strokeWidth = 2.0f
-                    )
-
-                    drawLine(
-                        color = Color.White,
-                        start = Offset(scaleLeftX, scaleBaselineY - 4.dp.toPx()),
-                        end = Offset(scaleLeftX, scaleBaselineY + 4.dp.toPx()),
-                        strokeWidth = 2.0f
-                    )
-
-                    drawLine(
-                        color = Color.White,
-                        start = Offset(scaleRightX, scaleBaselineY - 4.dp.toPx()),
-                        end = Offset(scaleRightX, scaleBaselineY + 4.dp.toPx()),
-                        strokeWidth = 2.0f
-                    )
+                val barWidthPx = (chosenMeters * camera.currentScale).toFloat()
+                val scaleText = if (chosenMeters >= 1000.0) {
+                    val km = chosenMeters / 1000.0
+                    if (km % 1.0 == 0.0) "${km.toInt()} km" else String.format(Locale.US, "%.1f km", km)
+                } else {
+                    "${chosenMeters.toInt()} m"
                 }
+
+                val scaleLeftX = 14.dp.toPx()
+                val scaleRightX = scaleLeftX + barWidthPx
+                val scaleBaselineY = size.height - 46.dp.toPx()
+
+                val scaleTextResult = textMeasurer.measure(
+                    text = scaleText,
+                    style = TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                )
+
+                val bgPadding = 6.dp.toPx()
+                drawRoundRect(
+                    color = Color(0xCC0F172A),
+                    topLeft = Offset(scaleLeftX - bgPadding, scaleBaselineY - scaleTextResult.size.height - 6f),
+                    size = Size(barWidthPx + bgPadding * 2f, scaleTextResult.size.height + 12.dp.toPx()),
+                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                )
+                drawText(scaleTextResult, topLeft = Offset(scaleLeftX + (barWidthPx - scaleTextResult.size.width) / 2f, scaleBaselineY - scaleTextResult.size.height - 2f))
+                drawLine(
+                    color = Color.White,
+                    start = Offset(scaleLeftX, scaleBaselineY),
+                    end = Offset(scaleRightX, scaleBaselineY),
+                    strokeWidth = 2.0f
+                )
+                drawLine(
+                    color = Color.White,
+                    start = Offset(scaleLeftX, scaleBaselineY - 4.dp.toPx()),
+                    end = Offset(scaleLeftX, scaleBaselineY + 4.dp.toPx()),
+                    strokeWidth = 2.0f
+                )
+                drawLine(
+                    color = Color.White,
+                    start = Offset(scaleRightX, scaleBaselineY - 4.dp.toPx()),
+                    end = Offset(scaleRightX, scaleBaselineY + 4.dp.toPx()),
+                    strokeWidth = 2.0f
+                )
             }
         }
 
-        // --- FLOATING COMPASS ROSE (Toggles between North-Up and Leg View) ---
+        // Floating Compass Button
         val legBearing = if (activeLeg != null) activeLeg.start.bearingTo(activeLeg.target) else null
         CompassRoseButton(
             isLegView = isLegView,
@@ -1290,9 +909,7 @@ fun MapScreen(
                         panOffset = Offset.Zero
                     },
                     shape = RoundedCornerShape(6.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
-                    )
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f))
                 ) {
                     Text("Fit All", style = MaterialTheme.typography.labelSmall)
                 }
@@ -1370,10 +987,6 @@ fun MapScreen(
     }
 }
 
-/**
- * Floating Compass Rose Button.
- * Tapping toggles between North-Up and Leg View (Heads-Up).
- */
 @Composable
 private fun CompassRoseButton(
     isLegView: Boolean,
@@ -1475,18 +1088,6 @@ private fun CompassRoseButton(
                     .padding(bottom = 3.dp)
             )
         }
-    }
-}
-
-private fun formatGridLabel(coordMeters: Int, power: Int): String {
-    val localMeters = (coordMeters % 100000).let { if (it < 0) it + 100000 else it }
-    return when (power) {
-        0 -> String.format(Locale.US, "%05d", localMeters)
-        1 -> String.format(Locale.US, "%04d", localMeters / 10)
-        2 -> String.format(Locale.US, "%03d", localMeters / 100)
-        3 -> String.format(Locale.US, "%02d", (localMeters / 1000) % 100)
-        4 -> String.format(Locale.US, "%d0", (localMeters / 10000) % 10)
-        else -> String.format(Locale.US, "%d", coordMeters / 1000)
     }
 }
 
@@ -1725,6 +1326,29 @@ private fun AudioSettingsTab(
     onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // --- Navigation Presets (1-Tap Selection) ---
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Navigation & Terrain Profile", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Text("Choose a preset tuned for your terrain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                NavigationPreset.entries.forEach { preset ->
+                    if (preset == NavigationPreset.CUSTOM && hikeConfig.selectedPreset != NavigationPreset.CUSTOM) return@forEach
+                    FilterChip(
+                        selected = hikeConfig.selectedPreset == preset,
+                        onClick = { onUpdateHikeConfig { it.applyPreset(preset) } },
+                        label = { Text(preset.displayName.substringBefore(" /"), fontSize = 11.sp) }
+                    )
+                }
+            }
+            Text(hikeConfig.selectedPreset.description, style = MaterialTheme.typography.labelSmall, color = Color(0xFF38BDF8), fontSize = 10.5.sp)
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1761,7 +1385,13 @@ private fun AudioSettingsTab(
             onValueChange = {
                 minAngleText = it
                 it.toDoubleOrNull()?.let { newAngle ->
-                    onUpdateHikeConfig { cfg -> cfg.copy(offCourseMinAngleDeg = newAngle, offCourseHeadingDevDeg = newAngle) }
+                    onUpdateHikeConfig { cfg ->
+                        cfg.copy(
+                            offCourseMinAngleDeg = newAngle,
+                            offCourseHeadingDevDeg = newAngle,
+                            selectedPreset = NavigationPreset.CUSTOM
+                        )
+                    }
                 }
             },
             singleLine = true,
@@ -1775,7 +1405,13 @@ private fun AudioSettingsTab(
             onValueChange = {
                 maxCooldownText = it
                 it.toLongOrNull()?.let { newSec ->
-                    onUpdateHikeConfig { cfg -> cfg.copy(offCourseMaxCooldownSec = newSec, steadyCoolOffSec = newSec) }
+                    onUpdateHikeConfig { cfg ->
+                        cfg.copy(
+                            offCourseMaxCooldownSec = newSec,
+                            steadyCoolOffSec = newSec,
+                            selectedPreset = NavigationPreset.CUSTOM
+                        )
+                    }
                 }
             },
             singleLine = true,
@@ -1789,7 +1425,12 @@ private fun AudioSettingsTab(
             onValueChange = {
                 severeAngleText = it
                 it.toDoubleOrNull()?.let { newAngle ->
-                    onUpdateHikeConfig { cfg -> cfg.copy(offCourseSevereAngleDeg = newAngle) }
+                    onUpdateHikeConfig { cfg ->
+                        cfg.copy(
+                            offCourseSevereAngleDeg = newAngle,
+                            selectedPreset = NavigationPreset.CUSTOM
+                        )
+                    }
                 }
             },
             singleLine = true,
@@ -1803,7 +1444,13 @@ private fun AudioSettingsTab(
             onValueChange = {
                 minCooldownText = it
                 it.toLongOrNull()?.let { newSec ->
-                    onUpdateHikeConfig { cfg -> cfg.copy(offCourseMinCooldownSec = newSec, driftCoolOffSec = newSec) }
+                    onUpdateHikeConfig { cfg ->
+                        cfg.copy(
+                            offCourseMinCooldownSec = newSec,
+                            driftCoolOffSec = newSec,
+                            selectedPreset = NavigationPreset.CUSTOM
+                        )
+                    }
                 }
             },
             singleLine = true,

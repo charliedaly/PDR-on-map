@@ -25,13 +25,18 @@ data class EkfConfig(
 
 class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
 
-    // State: [x (Easting m), y (Northing m), vx (m/s), vy (m/s), stride (m), compassBias (rad)]
+    // State: [x, y, vx, vy, stride, compassBias]
     private var posX: Double = 0.0
     private var posY: Double = 0.0
     private var velX: Double = 0.0
     private var velY: Double = 0.0
     private var strideMeters: Double = config.defaultStrideMeters
     private var compassBiasRad: Double = 0.0
+
+    // Altitude & Slope tracking
+    private var altitudeMeters: Double = 0.0
+    private var lastAltitudeTimestampMs: Long = 0L
+    private var climbRateMps: Double = 0.0
 
     // Variances
     private var varPosX: Double = config.initialPosVariance
@@ -50,12 +55,10 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
     private var lastRawSensorHeadingRad: Double = 0.0
     private var isHeadingInitialized = false
 
-    // Previous GPS location for course over ground & velocity calculations
     private var prevGpsX: Double? = null
     private var prevGpsY: Double? = null
     private var prevGpsTimeMs: Long = 0L
 
-    // Calibration baseline anchor across multiple 1 Hz fixes (accumulates until >= 7.0m)
     private var anchorGpsX: Double = 0.0
     private var anchorGpsY: Double = 0.0
     private var hasAnchor: Boolean = false
@@ -84,6 +87,9 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         velY = 0.0
         strideMeters = config.defaultStrideMeters
         compassBiasRad = 0.0
+        altitudeMeters = 0.0
+        lastAltitudeTimestampMs = 0L
+        climbRateMps = 0.0
 
         varPosX = config.initialPosVariance
         varPosY = config.initialPosVariance
@@ -108,6 +114,18 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
     }
 
     @Synchronized
+    fun onAltitudeUpdate(newAltitudeMeters: Double, timestampMs: Long = System.currentTimeMillis()) {
+        if (lastAltitudeTimestampMs > 0L && timestampMs > lastAltitudeTimestampMs) {
+            val dtSec = ((timestampMs - lastAltitudeTimestampMs) / 1000.0).coerceIn(0.5, 10.0)
+            val deltaH = newAltitudeMeters - altitudeMeters
+            val instantClimbRate = deltaH / dtSec
+            climbRateMps += 0.20 * (instantClimbRate - climbRateMps)
+        }
+        altitudeMeters = newAltitudeMeters
+        lastAltitudeTimestampMs = timestampMs
+    }
+
+    @Synchronized
     fun setHeadingRad(headingRad: Double) {
         if (headingRad.isNaN() || headingRad.isInfinite()) return
         val normalized = normalizeAngleRad(headingRad)
@@ -116,17 +134,16 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             currentHeadingRad = normalized
         } else {
             val diff = normalizeAngleRad(normalized - currentHeadingRad)
-            // Circular exponential moving average: smooths chest bobbing without lagging real turns
             currentHeadingRad = normalizeAngleRad(currentHeadingRad + 0.25 * diff)
         }
     }
 
+    @JvmOverloads
     @Synchronized
     fun predict(dtSec: Double = 1.0, currentEventTimeMs: Long = 0L): EkfState {
         if (!isInitializedWithGps) return getEkfState()
 
         val clampedDt = dtSec.coerceIn(0.01, 2.0)
-        // Use event timestamp if replaying, system time if live
         val now = if (currentEventTimeMs > 0L) currentEventTimeMs else System.currentTimeMillis()
         val timeSinceStepSec = if (lastStepTimestampMs > 0L) {
             ((now - lastStepTimestampMs) / 1000.0).coerceAtLeast(0.0)
@@ -134,7 +151,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             2.0
         }
 
-        // Velocity decay when stationary for > 1.5s
         if (timeSinceStepSec > 1.5) {
             val decay = exp(-3.0 * clampedDt)
             velX *= decay
@@ -147,10 +163,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         return getEkfState()
     }
 
-    /**
-     * PDR Step Propagation.
-     * Advances position along the bias-corrected heading using the calibrated stride length.
-     */
     @Synchronized
     fun onStepDetected(headingRawRad: Double, timestampMs: Long) {
         if (!isInitializedWithGps) return
@@ -159,7 +171,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         stepCount++
         lastRawSensorHeadingRad = headingRawRad
 
-        // Subtract learned compass bias so turns follow true ground motion
         val effectiveHeading = normalizeAngleRad(headingRawRad - compassBiasRad)
         setHeadingRad(effectiveHeading)
 
@@ -170,9 +181,14 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         }
         lastStepTimestampMs = timestampMs
 
-        // Advance position using dynamically calibrated stride length
-        val dX = strideMeters * sin(currentHeadingRad)
-        val dY = strideMeters * cos(currentHeadingRad)
+        // Slope-aware stride scaling from barometer
+        val horizontalSpeed = hypot(velX, velY).coerceAtLeast(0.5)
+        val slopeGrade = (climbRateMps / horizontalSpeed).coerceIn(-0.40, 0.50)
+        val slopeFactor = (1.0 - (slopeGrade * 0.70)).coerceIn(0.60, 1.15)
+        val effectiveStepLength = strideMeters * slopeFactor
+
+        val dX = effectiveStepLength * sin(currentHeadingRad)
+        val dY = effectiveStepLength * cos(currentHeadingRad)
 
         posX += dX
         posY += dY
@@ -183,7 +199,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         varPosX += 0.04
         varPosY += 0.04
 
-        // Accumulate raw step metrics for baseline calibration
         stepsInBaseline++
         rawHeadingSinSum += sin(headingRawRad)
         rawHeadingCosSum += cos(headingRawRad)
@@ -202,11 +217,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         compassBiasRad = normalizeAngleRad(compassBiasRad + 0.08 * diff)
     }
 
-    /**
-     * GPS Measurement Update.
-     * Fuses position innovation and calibrates stride length and compass bias
-     * over a robust >= 7.0 meter baseline across multiple GPS fixes.
-     */
     @Synchronized
     fun onGpsFix(
         lat: Double,
@@ -220,7 +230,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
 
         val gpsLocation = CoordinateUtils.latLonToMetric(lat, lon)
 
-        // First fix initialization
         if (!isInitializedWithGps) {
             posX = gpsLocation.x
             posY = gpsLocation.y
@@ -245,7 +254,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         val deltaY = gpsLocation.y - posY
         val distanceToGps = hypot(deltaX, deltaY)
 
-        // Derive GPS Course Over Ground and velocity from consecutive fixes
         val pX = prevGpsX
         val pY = prevGpsY
         if (pX != null && pY != null && prevGpsTimeMs > 0L) {
@@ -253,23 +261,25 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             val dtSec = ((timestampMs - prevGpsTimeMs) / 1000.0).coerceIn(0.2, 5.0)
             val gpsSpeedMps = gpsDisplacement / dtSec
 
-            if (gpsDisplacement >= 1.5 && accuracyMeters <= 10.0f && gpsSpeedMps >= 0.5) {
+            // CRITICAL: Only calibrate heading/bias from GPS if the hiker is actively walking
+            // Prevents stationary GPS jitter from corrupting compass bias
+            val isActivelyWalking = (stepCount > 0 && (timestampMs - lastStepTimestampMs <= 2500L))
+
+            if (isActivelyWalking && gpsDisplacement >= 2.0 && accuracyMeters <= 10.0f && gpsSpeedMps >= 0.5) {
                 val gpsCourseRad = atan2(gpsLocation.x - pX, gpsLocation.y - pY)
                 onGpsHeadingUpdate(gpsCourseRad)
-
-                // If step sensor is inactive (e.g. replaying a GPX track), heading follows Course Over Ground
-                if (stepCount == 0 || (timestampMs - lastStepTimestampMs > 3000L)) {
-                    setHeadingRad(gpsCourseRad)
-                    velX = gpsSpeedMps * sin(gpsCourseRad)
-                    velY = gpsSpeedMps * cos(gpsCourseRad)
-                }
+            } else if (stepCount == 0 && gpsDisplacement >= 2.5 && accuracyMeters <= 8.0f && gpsSpeedMps >= 0.6) {
+                // If replaying GPX with no steps, follow GPS Course Over Ground without corrupting bias
+                val gpsCourseRad = atan2(gpsLocation.x - pX, gpsLocation.y - pY)
+                setHeadingRad(gpsCourseRad)
+                velX = gpsSpeedMps * sin(gpsCourseRad)
+                velY = gpsSpeedMps * cos(gpsCourseRad)
             }
         }
         prevGpsX = gpsLocation.x
         prevGpsY = gpsLocation.y
         prevGpsTimeMs = timestampMs
 
-        // Watchdog: Clean re-anchor if PDR drifted severely
         if (distanceToGps > 25.0 && accuracyMeters <= 15.0f) {
             posX = gpsLocation.x
             posY = gpsLocation.y
@@ -279,7 +289,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             return getEkfState(activeIntervalMs)
         }
 
-        // Standard Kalman Innovation Update on Position
         val rVar = (accuracyMeters * accuracyMeters).toDouble().coerceAtLeast(4.0)
 
         val sX = varPosX + rVar
@@ -295,27 +304,20 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         varPosX = varPosX.coerceIn(1.0, 100.0)
         varPosY = varPosY.coerceIn(1.0, 100.0)
 
-        // -------------------------------------------------------------
-        // DYNAMIC STRIDE LENGTH & COMPASS BIAS CALIBRATION
-        // Evaluated across a robust >= 7.0 meter GPS baseline
-        // -------------------------------------------------------------
         if (!hasAnchor) {
             resetBaseline(gpsLocation.x, gpsLocation.y)
         } else if (accuracyMeters <= 12.0f) {
             val baselineGpsDist = hypot(gpsLocation.x - anchorGpsX, gpsLocation.y - anchorGpsY)
 
-            // Once the hiker has traversed >= 7.0 meters and taken >= 6 steps
             if (baselineGpsDist >= 7.0 && stepsInBaseline >= 6) {
                 val meanSin = rawHeadingSinSum / stepsInBaseline
                 val meanCos = rawHeadingCosSum / stepsInBaseline
-                val pathStraightness = hypot(meanSin, meanCos) // 1.0 = straight line
+                val pathStraightness = hypot(meanSin, meanCos)
 
-                // Only calibrate if the path was relatively straight (reject sharp turns)
                 if (pathStraightness >= 0.82) {
                     val trueGpsBearing = atan2(gpsLocation.x - anchorGpsX, gpsLocation.y - anchorGpsY)
                     val avgRawHeading = atan2(meanSin, meanCos)
 
-                    // 1. Calibrate Stride Length: True GPS Distance / Actual Steps Taken
                     val measuredStride = baselineGpsDist / stepsInBaseline
                     val clampedStride = measuredStride.coerceIn(config.minStrideMeters, config.maxStrideMeters)
                     val strideWeight = (0.20 * (1.0 - (accuracyMeters / 15.0))).coerceIn(0.05, 0.20)
@@ -323,7 +325,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
                     strideMeters = strideMeters.coerceIn(config.minStrideMeters, config.maxStrideMeters)
                     varStride = (varStride * 0.95 + 0.001).coerceIn(0.001, 0.05)
 
-                    // 2. Calibrate Compass Mount Bias: Raw Sensor Vector vs. True Ground Track
                     val observedBias = normalizeAngleRad(avgRawHeading - trueGpsBearing)
                     val biasError = normalizeAngleRad(observedBias - compassBiasRad)
                     val biasWeight = (0.15 * (1.0 - (accuracyMeters / 15.0))).coerceIn(0.03, 0.15)
@@ -331,7 +332,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
                     varBias = (varBias * 0.95 + 0.002).coerceIn(0.002, 0.10)
                 }
 
-                // Advance the anchor forward for the next 7-meter baseline
                 resetBaseline(gpsLocation.x, gpsLocation.y)
             }
         }
@@ -365,6 +365,7 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             bearingRad = Estimate(currentHeadingRad, bearingVar),
             compassBiasRad = Estimate(compassBiasRad, varBias),
             strideLengthMeters = Estimate(strideMeters, varStride),
+            altitudeMeters = altitudeMeters,
             stepCount = stepCount,
             gpsFixCount = gpsFixCount,
             activeGpsIntervalMs = activeIntervalMs,

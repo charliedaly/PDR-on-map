@@ -19,6 +19,7 @@ data class EkfState(
     val bearingRad: Estimate<Double> = Estimate(0.0, 0.05),
     val compassBiasRad: Estimate<Double> = Estimate(0.0, 0.05),
     val strideLengthMeters: Estimate<Double> = Estimate(0.75, 0.01),
+    val altitudeMeters: Double = 0.0,
     val stepCount: Int = 0,
     val gpsFixCount: Int = 0,
     val activeGpsIntervalMs: Long = 1000L,

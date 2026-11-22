@@ -16,10 +16,10 @@ data class BreadcrumbConfig(
     val showBreadcrumbs: Boolean = true,
     val dotDiameterPx: Float = 3.0f,
     val colorMode: BreadcrumbColorMode = BreadcrumbColorMode.GPS_PDR,
-    val speedStartColor: Long = 0xFF00FF00, // Green
-    val speedEndColor: Long = 0xFFFF0000,   // Red
-    val strideStartColor: Long = 0xFF00E5FF, // Cyan
-    val strideEndColor: Long = 0xFFFFD700,   // Gold
+    val speedStartColor: Long = 0xFF00FF00,
+    val speedEndColor: Long = 0xFFFF0000,
+    val strideStartColor: Long = 0xFF00E5FF,
+    val strideEndColor: Long = 0xFFFFD700,
     val fadeWithAge: Boolean = false,
     val showAccuracyCircles: Boolean = true,
     val showStationaryStops: Boolean = true
@@ -30,17 +30,51 @@ data class HikeConfig(
     val showAudioMessages: Boolean = false,
     val arriveThresholdMeters: Double = 10.0,
     val approachThresholdMeters: Double = 40.0,
-    val offCourseMinSpeedMps: Double = 0.6,
-    val offCourseMinAngleDeg: Double = 20.0,
-    val offCourseMaxCooldownSec: Long = 25L,
-    val offCourseSevereAngleDeg: Double = 90.0,
-    val offCourseMinCooldownSec: Long = 4L,
-    val offCourseHeadingDevDeg: Double = 20.0,
+    val offCourseMinSpeedMps: Double = 0.4,
+    val offCourseHeadingDevDeg: Double = 10.0,
     val driftCoolOffSec: Long = 4L,
     val steadyCoolOffSec: Long = 25L,
+    val offCourseSevereAngleDeg: Double = 90.0,
+    val selectedPreset: NavigationPreset = NavigationPreset.OPEN_MOUNTAIN,
+    // Aliases
+    val offCourseMinAngleDeg: Double = offCourseHeadingDevDeg,
+    val offCourseMaxCooldownSec: Long = steadyCoolOffSec,
+    val offCourseMinCooldownSec: Long = driftCoolOffSec,
     val speechRate: Float = 1.0f,
     val phoneMount: PhoneMount = PhoneMount.HANDHELD_OR_PACK_TOP
-)
+) {
+    fun applyPreset(preset: NavigationPreset): HikeConfig {
+        return when (preset) {
+            NavigationPreset.OPEN_MOUNTAIN -> this.copy(
+                selectedPreset = NavigationPreset.OPEN_MOUNTAIN,
+                offCourseHeadingDevDeg = 20.0,
+                driftCoolOffSec = 4L,
+                steadyCoolOffSec = 25L,
+                offCourseMinSpeedMps = 0.6,
+                arriveThresholdMeters = 10.0
+            )
+            NavigationPreset.SCRAMBLE_BOG -> this.copy(
+                selectedPreset = NavigationPreset.SCRAMBLE_BOG,
+                offCourseHeadingDevDeg = 30.0,
+                driftCoolOffSec = 6L,
+                steadyCoolOffSec = 35L,
+                offCourseMinSpeedMps = 0.3,
+                arriveThresholdMeters = 12.0
+            )
+            NavigationPreset.CANOPY_VALLEY -> this.copy(
+                selectedPreset = NavigationPreset.CANOPY_VALLEY,
+                offCourseHeadingDevDeg = 25.0,
+                driftCoolOffSec = 5L,
+                steadyCoolOffSec = 30L,
+                offCourseMinSpeedMps = 0.5,
+                arriveThresholdMeters = 15.0
+            )
+            NavigationPreset.CUSTOM -> this.copy(
+                selectedPreset = NavigationPreset.CUSTOM
+            )
+        }
+    }
+}
 
 data class MapConfig(
     val isLegView: Boolean = false,
@@ -48,7 +82,7 @@ data class MapConfig(
     val show100mGrid: Boolean = false,
     val showWaypointNames: Boolean = true,
     val showWaypointHeights: Boolean = true,
-    val showWaypointTimes: Boolean = true, // Shows arrival time (HH:mm) for reached/passed waypoints
+    val showWaypointTimes: Boolean = true,
     val gpsPollingIntervalMs: Long = 1000L,
     val showTelemetryViewport: Boolean = true,
     val showOsmBackground: Boolean = false

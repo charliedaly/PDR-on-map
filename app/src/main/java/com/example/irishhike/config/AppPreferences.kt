@@ -84,6 +84,7 @@ class AppPreferences(context: Context) {
             .putLong("offcourse_max_cooldown", config.offCourseMaxCooldownSec)
             .putFloat("offcourse_severe_angle", config.offCourseSevereAngleDeg.toFloat())
             .putLong("offcourse_min_cooldown", config.offCourseMinCooldownSec)
+            .putString("selected_preset", config.selectedPreset.name)
             .putFloat("speech_rate", config.speechRate)
             .putString("phone_mount", config.phoneMount.name)
             .apply()
@@ -102,6 +103,12 @@ class AppPreferences(context: Context) {
         val maxCooldown = prefs.getLong("offcourse_max_cooldown", 25L)
         val severeAngle = prefs.getFloat("offcourse_severe_angle", 90.0f).toDouble()
         val minCooldown = prefs.getLong("offcourse_min_cooldown", 4L)
+        val presetName = prefs.getString("selected_preset", NavigationPreset.OPEN_MOUNTAIN.name) ?: NavigationPreset.OPEN_MOUNTAIN.name
+        val selectedPreset = try {
+            NavigationPreset.valueOf(presetName)
+        } catch (_: Exception) {
+            NavigationPreset.OPEN_MOUNTAIN
+        }
 
         return HikeConfig(
             audioEnabled = prefs.getBoolean("audio_enabled", true),
@@ -113,6 +120,7 @@ class AppPreferences(context: Context) {
             offCourseMaxCooldownSec = maxCooldown,
             offCourseSevereAngleDeg = severeAngle,
             offCourseMinCooldownSec = minCooldown,
+            selectedPreset = selectedPreset,
             offCourseHeadingDevDeg = minAngle,
             driftCoolOffSec = minCooldown,
             steadyCoolOffSec = maxCooldown,

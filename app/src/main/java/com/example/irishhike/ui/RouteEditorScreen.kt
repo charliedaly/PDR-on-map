@@ -45,7 +45,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
@@ -58,6 +57,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.irishhike.model.Route
 import com.example.irishhike.model.Waypoint
+import com.example.irishhike.ui.map.MapCamera
+import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
+import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
 import com.example.irishhike.util.OsmTileManager
 import kotlin.math.hypot
@@ -68,9 +70,6 @@ enum class RouteEditorViewMode {
     SPREADSHEET
 }
 
-/**
- * Converts metric Irish National Grid (x, y) into a 10-figure alphanumeric reference (e.g. W5783271142).
- */
 fun toIrishGridRef(x: Double, y: Double): String {
     val gridLetters = arrayOf(
         arrayOf('A', 'B', 'C', 'D', 'E'),
@@ -161,7 +160,6 @@ fun RouteEditorScreen(
     var viewMode by remember { mutableStateOf(RouteEditorViewMode.MAP) }
     var selectedWaypointIndex by remember { mutableStateOf<Int?>(null) }
 
-    // Map Pan & Zoom states
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
@@ -169,7 +167,6 @@ fun RouteEditorScreen(
     var pendingCsvToSave by remember { mutableStateOf<String?>(null) }
     var pendingRouteToSave by remember { mutableStateOf<Route?>(null) }
 
-    // System Document Creator launcher for guaranteed write permissions across Android storage
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv")
     ) { targetUri: Uri? ->
@@ -198,7 +195,6 @@ fun RouteEditorScreen(
             sourceUri = initialRoute?.sourceUri
         )
 
-        // Save with alphanumeric Irish Grid reference in one column
         val header = "name,grid_ref,altitude"
         val rows = waypoints.map { wp ->
             "${wp.name},${toIrishGridRef(wp.x, wp.y)},${wp.altitude.toInt()}"
@@ -464,6 +460,7 @@ fun MapRouteEditor(
         }
     }
 
+    // Compute route bounding box
     var minX = Double.MAX_VALUE
     var maxX = -Double.MAX_VALUE
     var minY = Double.MAX_VALUE
@@ -475,22 +472,18 @@ fun MapRouteEditor(
         if (wp.y > maxY) maxY = wp.y
     }
     val padding = maxOf(250.0, maxOf(maxX - minX, maxY - minY) * 0.15)
-    val spanX = maxOf(400.0, maxX - minX + padding * 2)
-    val spanY = maxOf(400.0, maxY - minY + padding * 2)
-    val centerX = (minX + maxX) / 2.0
-    val centerY = (minY + maxY) / 2.0
+    val bounds = MetricBounds(
+        minX = minX - padding,
+        maxX = maxX + padding,
+        minY = minY - padding,
+        maxY = maxY + padding
+    )
 
     val currentWaypoints by rememberUpdatedState(waypoints)
     val currentZoomScale by rememberUpdatedState(zoomScale)
     val currentPanOffset by rememberUpdatedState(panOffset)
-    val currentSpanX by rememberUpdatedState(spanX)
-    val currentSpanY by rememberUpdatedState(spanY)
-    val currentCenterX by rememberUpdatedState(centerX)
-    val currentCenterY by rememberUpdatedState(centerY)
 
-    Box(
-        modifier = modifier.fillMaxSize()
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -504,6 +497,15 @@ fun MapRouteEditor(
                         while (true) {
                             val event = awaitPointerEvent()
                             val activePointers = event.changes.filter { it.pressed }
+
+                            val camera = MapCamera(
+                                widthPx = size.width.toFloat(),
+                                heightPx = size.height.toFloat(),
+                                zoomScale = currentZoomScale,
+                                panOffset = currentPanOffset,
+                                isLegView = false,
+                                baseBounds = bounds
+                            )
 
                             if (activePointers.isEmpty()) {
                                 if (!hasMoved) {
@@ -523,21 +525,6 @@ fun MapRouteEditor(
                                 val pointer = activePointers[0]
                                 val isDown = event.changes.any { !it.previousPressed && it.pressed }
 
-                                val widthPx = size.width.toFloat()
-                                val heightPx = size.height.toFloat()
-                                val baseScale = minOf(
-                                    (widthPx * 0.85f) / currentSpanX.toFloat(),
-                                    (heightPx * 0.85f) / currentSpanY.toFloat()
-                                ) * currentZoomScale
-                                val originCx = widthPx / 2f + currentPanOffset.x
-                                val originCy = heightPx / 2f + currentPanOffset.y
-
-                                fun toOffset(x: Double, y: Double): Offset {
-                                    val cx = originCx + ((x - currentCenterX) * baseScale).toFloat()
-                                    val cy = originCy - ((y - currentCenterY) * baseScale).toFloat()
-                                    return Offset(cx, cy)
-                                }
-
                                 if (isDown) {
                                     downPos = pointer.position
                                     hasMoved = false
@@ -545,7 +532,7 @@ fun MapRouteEditor(
                                     touchedPlusIdx = null
 
                                     for (i in currentWaypoints.indices.reversed()) {
-                                        val p = toOffset(currentWaypoints[i].x, currentWaypoints[i].y)
+                                        val p = camera.toScreenOffset(currentWaypoints[i].x, currentWaypoints[i].y)
                                         if (hypot((pointer.position.x - p.x).toDouble(), (pointer.position.y - p.y).toDouble()) <= 44.0) {
                                             touchedWaypointIdx = i
                                             draggingIndex = i
@@ -555,8 +542,8 @@ fun MapRouteEditor(
 
                                     if (touchedWaypointIdx == null) {
                                         for (i in 0 until currentWaypoints.size - 1) {
-                                            val p1 = toOffset(currentWaypoints[i].x, currentWaypoints[i].y)
-                                            val p2 = toOffset(currentWaypoints[i + 1].x, currentWaypoints[i + 1].y)
+                                            val p1 = camera.toScreenOffset(currentWaypoints[i].x, currentWaypoints[i].y)
+                                            val p2 = camera.toScreenOffset(currentWaypoints[i + 1].x, currentWaypoints[i + 1].y)
                                             val mid = Offset((p1.x + p2.x) / 2f, (p1.y + p2.y) / 2f)
                                             if (hypot((pointer.position.x - mid.x).toDouble(), (pointer.position.y - mid.y).toDouble()) <= 38.0) {
                                                 touchedPlusIdx = i
@@ -571,20 +558,16 @@ fun MapRouteEditor(
                                     }
 
                                     if (hasMoved) {
-                                        if (touchedWaypointIdx != null) {
-                                            if (touchedWaypointIdx in currentWaypoints.indices) {
-                                                val cur = currentWaypoints[touchedWaypointIdx]
-                                                val deltaX = delta.x / baseScale
-                                                val deltaY = -delta.y / baseScale
-                                                onWaypointMoved(
-                                                    touchedWaypointIdx,
-                                                    round(cur.x + deltaX),
-                                                    round(cur.y + deltaY)
-                                                )
-                                            }
+                                        if (touchedWaypointIdx != null && touchedWaypointIdx in currentWaypoints.indices) {
+                                            // Unified inverse projection: converts screen touch directly to metric coordinates
+                                            val newLocation = camera.toMetricLocation(pointer.position)
+                                            onWaypointMoved(
+                                                touchedWaypointIdx,
+                                                round(newLocation.x),
+                                                round(newLocation.y)
+                                            )
                                         } else {
-                                            val newPan = currentPanOffset + delta
-                                            onZoomPanChange(currentZoomScale, newPan)
+                                            onZoomPanChange(currentZoomScale, currentPanOffset + delta)
                                         }
                                         pointer.consume()
                                     }
@@ -626,80 +609,29 @@ fun MapRouteEditor(
                     }
                 }
         ) {
-            val widthPx = size.width
-            val heightPx = size.height
-            val baseScale = minOf(
-                (widthPx * 0.85f) / spanX.toFloat(),
-                (heightPx * 0.85f) / spanY.toFloat()
-            ) * zoomScale
-            val originCx = widthPx / 2f + panOffset.x
-            val originCy = heightPx / 2f + panOffset.y
+            val camera = MapCamera(
+                widthPx = size.width,
+                heightPx = size.height,
+                zoomScale = zoomScale,
+                panOffset = panOffset,
+                isLegView = false,
+                baseBounds = bounds
+            )
 
-            fun toOffset(x: Double, y: Double): Offset {
-                val sx = originCx + (x - centerX).toFloat() * baseScale
-                val sy = originCy - (y - centerY).toFloat() * baseScale
-                return Offset(sx, sy)
-            }
+            // Draw Unified Offline OSM Tiles Layer
+            drawOsmTilesLayer(
+                camera = camera,
+                context = context,
+                sharedTilePaint = sharedTilePaint,
+                sharedPolyMatrix = sharedPolyMatrix,
+                sharedSrcPoly = sharedSrcPoly,
+                sharedDstPoly = sharedDstPoly
+            )
 
-            try {
-                if (OsmTileManager.tileCacheVersion.intValue < 0) return@Canvas
-
-                val currentScale = baseScale.toDouble()
-                val autoZoom = round(kotlin.math.log2(93113.0 * currentScale)).toInt().coerceIn(10, 17)
-
-                val leftMeters = centerX + (0f - originCx) / currentScale
-                val rightMeters = centerX + (widthPx - originCx) / currentScale
-                val topMeters = centerY - (0f - originCy) / currentScale
-                val bottomMeters = centerY - (heightPx - originCy) / currentScale
-
-                val minVisX = minOf(leftMeters, rightMeters) - 400.0
-                val maxVisX = maxOf(leftMeters, rightMeters) + 400.0
-                val minVisY = minOf(topMeters, bottomMeters) - 400.0
-                val maxVisY = maxOf(topMeters, bottomMeters) + 400.0
-
-                val topoTiles = OsmTileManager.getTilesForArea(
-                    minX = minVisX, maxX = maxVisX, minY = minVisY, maxY = maxVisY, zoom = autoZoom
-                )
-
-                for (tile in topoTiles) {
-                    val pNW = toOffset(tile.nwMetric.x, tile.nwMetric.y)
-                    val pNE = toOffset(tile.neMetric.x, tile.neMetric.y)
-                    val pSE = toOffset(tile.seMetric.x, tile.seMetric.y)
-                    val pSW = toOffset(tile.swMetric.x, tile.swMetric.y)
-
-                    if (pNW.x.isFinite() && pNW.y.isFinite() &&
-                        pNE.x.isFinite() && pNE.y.isFinite() &&
-                        pSE.x.isFinite() && pSE.y.isFinite() &&
-                        pSW.x.isFinite() && pSW.y.isFinite()
-                    ) {
-                        sharedDstPoly[0] = pNW.x; sharedDstPoly[1] = pNW.y
-                        sharedDstPoly[2] = pNE.x; sharedDstPoly[3] = pNE.y
-                        sharedDstPoly[4] = pSE.x; sharedDstPoly[5] = pSE.y
-                        sharedDstPoly[6] = pSW.x; sharedDstPoly[7] = pSW.y
-
-                        sharedPolyMatrix.reset()
-                        if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {
-                            val bitmap = OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY)
-                            if (bitmap != null) {
-                                val androidBitmap = bitmap.asAndroidBitmap()
-                                if (!androidBitmap.isRecycled) {
-                                    drawContext.canvas.nativeCanvas.save()
-                                    drawContext.canvas.nativeCanvas.concat(sharedPolyMatrix)
-                                    drawContext.canvas.nativeCanvas.drawBitmap(androidBitmap, 0f, 0f, sharedTilePaint)
-                                    drawContext.canvas.nativeCanvas.restore()
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-                // Graceful fallback
-            }
-
-            // Draw Route Segments
+            // Draw Route Segments with '+' Insertion Nodes
             for (i in 0 until waypoints.size - 1) {
-                val p1 = toOffset(waypoints[i].x, waypoints[i].y)
-                val p2 = toOffset(waypoints[i + 1].x, waypoints[i + 1].y)
+                val p1 = camera.toScreenOffset(waypoints[i].x, waypoints[i].y)
+                val p2 = camera.toScreenOffset(waypoints[i + 1].x, waypoints[i + 1].y)
 
                 drawLine(
                     color = Color(0xFF0F172A).copy(alpha = 0.85f),
@@ -725,7 +657,7 @@ fun MapRouteEditor(
 
             // Draw Waypoint Markers
             waypoints.forEachIndexed { index, wp ->
-                val pos = toOffset(wp.x, wp.y)
+                val pos = camera.toScreenOffset(wp.x, wp.y)
                 val isSelected = selectedWaypointIndex == index
                 val isDragging = draggingIndex == index
                 val isStart = index == 0
@@ -855,7 +787,6 @@ fun SpreadsheetRouteEditor(
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        // Table Header
         Surface(
             shape = RoundedCornerShape(4.dp),
             color = Color(0xFF1E293B),
@@ -902,7 +833,6 @@ fun SpreadsheetRouteEditor(
                             modifier = Modifier.width(20.dp)
                         )
 
-                        // 1. Name cell
                         SpreadsheetCell(
                             value = wp.name,
                             onValueChange = { newName ->
@@ -913,7 +843,6 @@ fun SpreadsheetRouteEditor(
                             modifier = Modifier.weight(1.0f)
                         )
 
-                        // 2. Alphanumeric Grid Ref cell (e.g. W5783271142)
                         SpreadsheetCell(
                             value = toIrishGridRef(wp.x, wp.y),
                             onValueChange = { newRef ->
@@ -932,7 +861,6 @@ fun SpreadsheetRouteEditor(
                             modifier = Modifier.weight(1.4f)
                         )
 
-                        // 3. Altitude cell
                         SpreadsheetCell(
                             value = wp.altitude.toInt().toString(),
                             onValueChange = { newAltStr ->
@@ -945,7 +873,6 @@ fun SpreadsheetRouteEditor(
                             keyboardType = KeyboardType.Number
                         )
 
-                        // 4. In-place action buttons (Up, Down, Plus, Delete)
                         Row(
                             modifier = Modifier.weight(1.2f),
                             horizontalArrangement = Arrangement.SpaceEvenly,

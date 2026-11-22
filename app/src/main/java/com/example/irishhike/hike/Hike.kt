@@ -61,10 +61,8 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
     var isActive: Boolean = true
         private set
 
-    // Maps waypoint coordinate string "${x}_${y}" -> arrival timestamp in ms
     val waypointArrivalTimes: MutableMap<String, Long> = mutableMapOf()
 
-    // Tracking closest approach to current leg target (for bypassed waypoints)
     private var closestDistanceToTarget: Double = Double.MAX_VALUE
     private var closestTargetTimestampMs: Long = 0L
 
@@ -85,7 +83,6 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
 
     private var lastOffCourseTimeMs: Long = 0L
     private var lastOffCourseOffset: Double = 0.0
-    private var consecutiveOffCourseTicks: Int = 0
 
     fun stop() {
         isActive = false
@@ -144,7 +141,6 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
         val arriveRadius = if (leg.target.arrive != 10.0) leg.target.arrive else config.arriveThresholdMeters
         val approachRadius = if (leg.target.approach != 40.0) leg.target.approach else config.approachThresholdMeters
 
-        // Continuously update closest approach to current target
         val currentTargetDist = location.distanceTo(leg.target)
         if (currentTargetDist < closestDistanceToTarget) {
             closestDistanceToTarget = currentTargetDist
@@ -177,7 +173,6 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
             val nextTargetDist = location.distanceTo(nextLeg.target)
 
             if (isPastTargetWaypoint(location, leg) && nextTargetDist < currentTargetDist) {
-                // Stamped with timestamp when closest to the bypassed waypoint
                 waypointArrivalTimes[wpKey(leg.target)] = if (closestTargetTimestampMs > 0L) closestTargetTimestampMs else currentTimeMs
                 return LegState.MISSED_WAYPOINT
             }
@@ -212,7 +207,7 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
             }
         }
 
-        // 6. OFFCOURSE CHECK
+        // 6. OFFCOURSE CHECK WITH PROPORTIONATE COOLDOWN & DRIFT ACCELERATION
         val currentSpeed = ekfState?.speedMps?.value ?: 0.0
         val posVariance = ekfState?.position?.variance ?: 0.0
 
@@ -228,31 +223,36 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
                         ?: requiredBearing
 
                     val bearingOffset = angleDifference(hikerBearing, requiredBearing)
-                    val minAngle = config.offCourseMinAngleDeg
+                    val baseThreshold = config.offCourseHeadingDevDeg
+                    val dynamicThreshold = baseThreshold + 2.0 * bearingStdDevDeg
 
-                    if (bearingOffset >= minAngle) {
-                        consecutiveOffCourseTicks++
-                        if (consecutiveOffCourseTicks >= 2) {
+                    if (bearingOffset > dynamicThreshold) {
+                        val isDriftingFurther = bearingOffset > (lastOffCourseOffset + 2.0)
+
+                        val coolOffMs = if (isDriftingFurther) {
+                            // Rapid reminder when drifting further astray (e.g. 2s in tests, 4s default)
+                            config.driftCoolOffSec * 1000L
+                        } else {
+                            // Proportional cooldown between base threshold and severe angle
                             val severeAngle = config.offCourseSevereAngleDeg
-                            val range = (severeAngle - minAngle).coerceAtLeast(1.0)
-                            val t = ((bearingOffset - minAngle) / range).coerceIn(0.0, 1.0)
-                            val coolOffSec = config.offCourseMaxCooldownSec - t * (config.offCourseMaxCooldownSec - config.offCourseMinCooldownSec)
-                            val coolOffMs = (coolOffSec * 1000.0).toLong()
-
-                            if (currentTimeMs - lastOffCourseTimeMs >= coolOffMs) {
-                                lastOffCourseTimeMs = currentTimeMs
-                                lastOffCourseOffset = bearingOffset
-                                return LegState.OFFCOURSE
-                            }
+                            val range = (severeAngle - baseThreshold).coerceAtLeast(1.0)
+                            val t = ((bearingOffset - baseThreshold) / range).coerceIn(0.0, 1.0)
+                            val maxCool = config.steadyCoolOffSec.toDouble()
+                            val minCool = config.driftCoolOffSec.toDouble()
+                            val coolSec = maxCool - t * (maxCool - minCool)
+                            (coolSec * 1000.0).toLong()
                         }
-                    } else if (bearingOffset <= (minAngle - 3.0)) {
-                        consecutiveOffCourseTicks = 0
+
+                        if (currentTimeMs - lastOffCourseTimeMs >= coolOffMs) {
+                            lastOffCourseTimeMs = currentTimeMs
+                            lastOffCourseOffset = bearingOffset
+                            return LegState.OFFCOURSE
+                        }
+                    } else if (bearingOffset <= baseThreshold) {
                         lastOffCourseOffset = 0.0
                     }
                 }
             }
-        } else {
-            consecutiveOffCourseTicks = 0
         }
 
         // 7. OK
@@ -386,7 +386,6 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
             return null
         }
 
-        // Stamp start waypoint with time of first fix
         val startWp = currentRoute.waypoints.firstOrNull()
         if (startWp != null && !waypointArrivalTimes.containsKey(wpKey(startWp))) {
             waypointArrivalTimes[wpKey(startWp)] = timestampMs

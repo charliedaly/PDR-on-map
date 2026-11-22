@@ -50,7 +50,7 @@ fun HikeNavigationPanel(
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            // Line 1: Leg number + Prev / Next / Edit buttons
+            // Line 1: Leg number + navigation buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -107,20 +107,30 @@ fun HikeNavigationPanel(
                 }
             }
 
-            // Line 2: Start waypoint, bearing, distance, target waypoint
+            // Line 2: Start waypoint -> bearing & distance -> Target waypoint (+ climb remaining)
             val startName = activeLeg?.start?.name?.ifBlank { "Start" } ?: "Start"
             val targetName = activeLeg?.target?.name?.ifBlank { "Target" } ?: "Target"
             val legBearing = if (activeLeg != null) activeLeg.start.bearingTo(activeLeg.target) else 0.0
             val legLength = if (activeLeg != null) activeLeg.start.distanceTo(activeLeg.target) else 0.0
 
+            val currentAlt = activeEkfState.altitudeMeters
+            val targetAlt = activeLeg?.target?.altitude ?: 0.0
+            val climbRemaining = if (targetAlt > 0.0 && currentAlt > 0.0) (targetAlt - currentAlt).toInt() else null
+
+            val climbText = when {
+                climbRemaining != null && climbRemaining > 5 -> " • ▲ ${climbRemaining}m climb"
+                climbRemaining != null && climbRemaining < -15 -> " • ▼ ${-climbRemaining}m descent"
+                else -> ""
+            }
+
             Text(
-                text = "$startName ➔ %03.0f° • %.0fm ➔ $targetName".format(Locale.US, legBearing, legLength),
+                text = "$startName ➔ %03.0f° • %.0fm$climbText ➔ $targetName".format(Locale.US, legBearing, legLength),
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFF9FB3C8),
                 fontWeight = FontWeight.SemiBold
             )
 
-            // Line 3: Hiker current coordinates, bearing, distance to target, speed
+            // Line 3: Hiker current coordinates, bearing, distance to target, speed & altitude
             val hikerLoc = activeEkfState.position.value
             val gridRefStr = if (activeEkfState.isInitializedWithGps) {
                 val easting6 = ((hikerLoc.x.toInt() % 100000) / 100).coerceIn(0, 999)
@@ -135,8 +145,10 @@ fun HikeNavigationPanel(
             val distFromTarget = if (activeLeg != null) Math.hypot(activeLeg.target.x - hikerLoc.x, activeLeg.target.y - hikerLoc.y) else 0.0
             val speedMps = activeEkfState.speedMps.value
 
+            val altSuffix = if (currentAlt > 0.0) " %.0fm".format(currentAlt) else ""
+
             Text(
-                text = "Hiker: ($gridRefStr) %03.0f° %.0fm %.1fm/s".format(
+                text = "Hiker: ($gridRefStr) %03.0f° %.0fm %.1fm/s$altSuffix".format(
                     Locale.US,
                     normalizedBearing,
                     distFromTarget,

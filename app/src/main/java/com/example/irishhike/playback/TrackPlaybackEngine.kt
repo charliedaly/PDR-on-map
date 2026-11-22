@@ -110,7 +110,6 @@ class TrackPlaybackEngine {
                         }
                         lastEventTimeMs = event.timestampMs
 
-                        // Paces Compose redraws to a smooth ~33 fps (30ms)
                         val now = System.currentTimeMillis()
                         val isLastEvent = (currentIndex == eventList.size - 1)
                         val shouldNotifyUi = isLastEvent || (now - lastUiNotifyTimeMs >= 30L)
@@ -169,69 +168,69 @@ class TrackPlaybackEngine {
         _progress.value = PlaybackProgress(0, _events.value.size, 0L)
     }
 
-    suspend fun stepForward() = playbackMutex.withLock {
-        val eventList = _events.value
-        if (eventList.isEmpty()) return@withLock
+    suspend fun stepForward() {
+        playbackMutex.withLock {
+            val eventList = _events.value
+            if (eventList.isEmpty()) return@withLock
 
-        if (_isPlaying.value && !_isPaused.value) {
+            if (_isPlaying.value && !_isPaused.value) {
+                _isPaused.value = true
+            }
+
+            if (currentIndex >= eventList.size) return@withLock
+
+            if (!_isPlaying.value && !_isPaused.value || HikeRepository.activeHike == null) {
+                ekfEngine.reset()
+                HikeRepository.startHike(HikeRepository.activeRoute.value)
+                breadcrumbIdSeq = 1L
+                currentIndex = 0
+            }
             _isPaused.value = true
+
+            val event = eventList[currentIndex]
+            processEvent(event, notifyUi = true)
+            currentIndex++
+
+            _progress.value = PlaybackProgress(
+                currentIndex = currentIndex,
+                totalEvents = eventList.size,
+                currentTimestampMs = event.timestampMs
+            )
         }
+    }
 
-        if (currentIndex >= eventList.size) return@withLock
+    suspend fun stepBack() {
+        playbackMutex.withLock {
+            val eventList = _events.value
+            if (eventList.isEmpty()) return@withLock
 
-        if (!_isPlaying.value && !_isPaused.value || HikeRepository.activeHike == null) {
+            if (_isPlaying.value && !_isPaused.value) {
+                _isPaused.value = true
+            }
+
+            if (currentIndex <= 0) return@withLock
+
+            val targetIndex = currentIndex - 1
+            _isPaused.value = true
+
             ekfEngine.reset()
             HikeRepository.startHike(HikeRepository.activeRoute.value)
             breadcrumbIdSeq = 1L
             currentIndex = 0
+
+            for (k in 0 until targetIndex) {
+                processEvent(eventList[k], notifyUi = (k == targetIndex - 1))
+                currentIndex++
+            }
+
+            _progress.value = PlaybackProgress(
+                currentIndex = targetIndex,
+                totalEvents = eventList.size,
+                currentTimestampMs = if (targetIndex > 0) eventList[targetIndex - 1].timestampMs else 0L
+            )
         }
-        _isPaused.value = true
-
-        val event = eventList[currentIndex]
-        processEvent(event, notifyUi = true)
-        currentIndex++
-
-        _progress.value = PlaybackProgress(
-            currentIndex = currentIndex,
-            totalEvents = eventList.size,
-            currentTimestampMs = event.timestampMs
-        )
     }
 
-    suspend fun stepBack() = playbackMutex.withLock {
-        val eventList = _events.value
-        if (eventList.isEmpty()) return@withLock
-
-        if (_isPlaying.value && !_isPaused.value) {
-            _isPaused.value = true
-        }
-
-        if (currentIndex <= 0) return@withLock
-
-        val targetIndex = currentIndex - 1
-        _isPaused.value = true
-
-        ekfEngine.reset()
-        HikeRepository.startHike(HikeRepository.activeRoute.value)
-        breadcrumbIdSeq = 1L
-        currentIndex = 0
-
-        for (k in 0 until targetIndex) {
-            processEvent(eventList[k], notifyUi = (k == targetIndex - 1))
-            currentIndex++
-        }
-
-        _progress.value = PlaybackProgress(
-            currentIndex = targetIndex,
-            totalEvents = eventList.size,
-            currentTimestampMs = if (targetIndex > 0) eventList[targetIndex - 1].timestampMs else 0L
-        )
-    }
-
-    /**
-     * Authentically simulates the EKF algorithm live from raw sensor events,
-     * ensuring dynamic calibration of stride length, compass bias, and heading.
-     */
     private suspend fun processEvent(event: TrackPlaybackEvent, notifyUi: Boolean = true) {
         when (event) {
             is TrackPlaybackEvent.GpsPointEvent -> {
@@ -266,7 +265,6 @@ class TrackPlaybackEngine {
 
             is TrackPlaybackEvent.TimeTickEvent -> {
                 if (ekfEngine.isInitialized) {
-                    // Pass event.timestampMs to prevent false velocity decay
                     val liveEkfState = ekfEngine.predict(event.dtSec, event.timestampMs)
 
                     if (notifyUi) {

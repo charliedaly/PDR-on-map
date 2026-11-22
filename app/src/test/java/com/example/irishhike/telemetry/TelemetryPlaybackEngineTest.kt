@@ -1,5 +1,6 @@
 package com.example.irishhike.telemetry
 
+import com.example.irishhike.playback.PlaybackProgress
 import com.example.irishhike.playback.TrackPlaybackEngine
 import com.example.irishhike.playback.TrackPlaybackEvent
 import com.example.irishhike.repository.HikeRepository
