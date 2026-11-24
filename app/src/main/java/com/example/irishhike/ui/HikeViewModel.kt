@@ -11,14 +11,18 @@ import com.example.irishhike.config.HikeConfig
 import com.example.irishhike.config.MapConfig
 import com.example.irishhike.data.EkfState
 import com.example.irishhike.model.Breadcrumb
+import com.example.irishhike.model.Location
 import com.example.irishhike.model.Route
+import com.example.irishhike.model.Waypoint
 import com.example.irishhike.repository.HikeRepository
 import com.example.irishhike.service.PdrTrackingService
 import com.example.irishhike.playback.PlaybackProgress
 import com.example.irishhike.telemetry.TelemetryEvent
 import com.example.irishhike.telemetry.TelemetryRecorder
 import com.example.irishhike.util.HikerTrackExporter
+import com.example.irishhike.util.OsmTileManager
 import com.example.irishhike.util.RouteParser
+import com.example.irishhike.util.TileDownloadManifest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -77,17 +81,49 @@ class HikeViewModel : ViewModel() {
             .launchIn(viewModelScope)
     }
 
+    fun startNewRouteCreation(): Route {
+        val currentEkf = ekfState.value
+        val startLoc = if (currentEkf.isInitializedWithGps && currentEkf.position.value.x > 0.0) {
+            Location(currentEkf.position.value.x, currentEkf.position.value.y, currentEkf.altitudeMeters)
+        } else {
+            Location(112608.0, 83583.0, 150.0)
+        }
+
+        val initialWp = Waypoint.fromMetric(
+            name = "Start",
+            x = startLoc.x,
+            y = startLoc.y,
+            altitude = startLoc.altitude
+        )
+        val newRoute = Route.createFromWaypoints("New Route", listOf(initialWp))
+        HikeRepository.setActiveRoute(newRoute)
+        return newRoute
+    }
+
     fun loadRouteFromUri(context: Context, uri: Uri) {
         try {
-            val csvContent = context.contentResolver.openInputStream(uri)?.use { inputStream ->
+            val content = context.contentResolver.openInputStream(uri)?.use { inputStream ->
                 inputStream.bufferedReader().use { it.readText() }
             } ?: return
+
             val routeName = RouteParser.extractRouteNameFromUri(context, uri)
-            val parsedRoute = Route.parseFromCsvContent(routeName, csvContent, sourceUri = uri)
-            android.util.Log.d("HikeViewModel", "Loaded route '$routeName' with sourceUri: $uri")
-            HikeRepository.setActiveRouteWithContent(routeName, csvContent, parsedRoute)
+            val waypoints = RouteParser.parseContent(content)
+            val parsedRoute = Route.createFromWaypoints(routeName, waypoints, sourceUri = uri)
+
+            HikeRepository.setActiveRouteWithContent(routeName, content, parsedRoute)
+            autoFetchRouteTilesInBackground(context.applicationContext, parsedRoute)
         } catch (e: Exception) {
             e.printStackTrace()
+            Toast.makeText(context, "Error loading route file", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun autoFetchRouteTilesInBackground(context: Context, route: Route) {
+        if (route.waypoints.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!TileDownloadManifest.isRouteDownloaded(context, route.name)) {
+                OsmTileManager.downloadRouteAreaTiles(context, route)
+            }
         }
     }
 
@@ -95,7 +131,6 @@ class HikeViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             val history = HikeRepository.getBreadcrumbHistory()
             val currentRoute = activeRoute.value
-            android.util.Log.d("HikeViewModel", "Exporting ${history.size} breadcrumbs on background thread...")
 
             val exportedFile = HikerTrackExporter.exportBreadcrumbsToGpx(
                 context,
@@ -117,12 +152,6 @@ class HikeViewModel : ViewModel() {
                 }
             }
         }
-    }
-
-    fun loadSampleRoute() {
-        val sampleCsv = RouteParser.generateSampleIrishGridCsv()
-        val route = Route.parseFromCsvContent("Sample Irish Route", sampleCsv)
-        HikeRepository.setActiveRouteWithContent("Sample Irish Route", sampleCsv, route)
     }
 
     fun updateHikeConfig(transform: (HikeConfig) -> HikeConfig) {
@@ -160,6 +189,7 @@ class HikeViewModel : ViewModel() {
                                 longitude = te.longitude,
                                 accuracyMeters = te.accuracyMeters,
                                 activeIntervalMs = te.activeIntervalMs,
+                                altitudeMeters = te.altitudeMeters,
                                 recordedEkfState = te.recordedEkfState
                             )
                             is TelemetryEvent.StepDetectedEvent -> com.example.irishhike.playback.TrackPlaybackEvent.PdrStepEvent(
@@ -281,7 +311,6 @@ class HikeViewModel : ViewModel() {
 
             withContext(Dispatchers.Main) {
                 if (file != null && file.exists()) {
-                    android.util.Log.i("HikeViewModel", "Saved $count telemetry events to ${file.absolutePath}")
                     val routeFolderName = targetDir.name
                     Toast.makeText(
                         context,
@@ -304,11 +333,12 @@ class HikeViewModel : ViewModel() {
         context.startService(intent)
     }
 
-    fun saveEditedRoute(routeName: String, route: Route) {
+    fun saveEditedRoute(context: Context, routeName: String, route: Route) {
         val csv = route.waypoints.joinToString("\n") { wp ->
             "${wp.name},${wp.x},${wp.y},${wp.altitude}"
         }
         HikeRepository.setActiveRouteWithContent(routeName, csv, route, preserveTracking = true)
+        autoFetchRouteTilesInBackground(context.applicationContext, route)
     }
 
     fun initTts(context: Context) {

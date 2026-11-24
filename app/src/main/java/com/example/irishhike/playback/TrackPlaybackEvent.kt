@@ -11,6 +11,7 @@ sealed class TrackPlaybackEvent {
         val longitude: Double,
         val accuracyMeters: Float,
         val activeIntervalMs: Long = 1000L,
+        val altitudeMeters: Double = 0.0,
         val recordedEkfState: EkfState? = null,
         val isGpsFix: Boolean = true
     ) : TrackPlaybackEvent()

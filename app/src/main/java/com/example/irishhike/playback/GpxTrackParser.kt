@@ -53,6 +53,7 @@ object GpxTrackParser {
                     var timeMs: Long? = null
                     var accuracy = 5.0f
                     var isGpsFix = true
+                    var altitude = 0.0
 
                     val timeNodes = node.getElementsByTagName("time")
                     if (timeNodes.length > 0) {
@@ -60,7 +61,11 @@ object GpxTrackParser {
                         timeMs = parseIsoTimestamp(timeStr)
                     }
 
-                    // Fallback: If timestamp is missing or unparseable, simulate 1 Hz interval
+                    val eleNodes = node.getElementsByTagName("ele")
+                    if (eleNodes.length > 0) {
+                        altitude = eleNodes.item(0).textContent.trim().toDoubleOrNull() ?: 0.0
+                    }
+
                     val effectiveTimeMs = timeMs ?: if (lastTimeMs > 0L) lastTimeMs + 1000L else System.currentTimeMillis()
 
                     val accuracyNodes = node.getElementsByTagName("accuracy")
@@ -89,6 +94,7 @@ object GpxTrackParser {
                             timestampMs = effectiveTimeMs,
                             latitude = lat,
                             longitude = lon,
+                            altitudeMeters = altitude,
                             accuracyMeters = accuracy,
                             activeIntervalMs = 1000L,
                             isGpsFix = isGpsFix

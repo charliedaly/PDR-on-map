@@ -13,6 +13,7 @@ sealed class TelemetryEvent : Serializable {
         val longitude: Double,
         val accuracyMeters: Float,
         val activeIntervalMs: Long,
+        val altitudeMeters: Double = 0.0,
         override val recordedEkfState: EkfState? = null
     ) : TelemetryEvent()
 

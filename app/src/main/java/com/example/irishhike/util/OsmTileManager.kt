@@ -3,8 +3,6 @@ package com.example.irishhike.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Paint
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
@@ -19,6 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -28,41 +27,11 @@ object OsmTileManager {
     private val cornerCache = LruCache<String, MetricTileCorners>(1000)
     private val loadingKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    // Reusable single static fallback bitmap to avoid allocation thrashing/GC ANR during tile loading
-    private val fallbackImageBitmap: ImageBitmap by lazy {
-        val bitmap = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-
-        val bgPaint = Paint().apply {
-            color = android.graphics.Color.parseColor("#151D2A")
-            style = Paint.Style.FILL
-        }
-        canvas.drawRect(0f, 0f, 256f, 256f, bgPaint)
-
-        val gridPaint = Paint().apply {
-            color = android.graphics.Color.parseColor("#233146")
-            strokeWidth = 1f
-            style = Paint.Style.STROKE
-        }
-        canvas.drawRect(0f, 0f, 256f, 256f, gridPaint)
-
-        val textPaint = Paint().apply {
-            color = android.graphics.Color.parseColor("#3B4D66")
-            textSize = 18f
-            isAntiAlias = true
-        }
-        canvas.drawText("OSM Map Tile", 12f, 28f, textPaint)
-
-        bitmap.asImageBitmap()
-    }
-
-    // Ireland WGS84 Bounding Box
     const val IRELAND_MIN_LAT = 51.4
     const val IRELAND_MAX_LAT = 55.4
     const val IRELAND_MIN_LON = -10.5
     const val IRELAND_MAX_LON = -5.5
 
-    // Reactive Compose state trigger to automatically re-render map canvas when background tiles finish decoding from disk
     val tileCacheVersion = androidx.compose.runtime.mutableIntStateOf(0)
 
     fun clearCache() {
@@ -88,7 +57,14 @@ object OsmTileManager {
         val cacheKey = "$zoom/$tileX/$tileY"
         if (memoryCache.get(cacheKey) != null) return true
         val tileFile = File(context.filesDir, "tiles_topo/$zoom/$tileX/$tileY.png")
-        return tileFile.exists() && tileFile.length() > 0L
+        if (tileFile.exists() && tileFile.length() > 0L) return true
+
+        // Check bundled app assets
+        return try {
+            context.assets.open("tiles_topo/$zoom/$tileX/$tileY.png").use { true }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     @OptIn(DelicateCoroutinesApi::class)
@@ -105,30 +81,46 @@ object OsmTileManager {
                 var pY = tileY
 
                 while (pZoom >= 8) {
+                    var parentBitmap: Bitmap? = null
+
+                    // 1. Check local file storage
                     val pFile = File(context.filesDir, "tiles_topo/$pZoom/$pX/$pY.png")
                     if (pFile.exists() && pFile.length() > 0) {
-                        val parentBitmap = BitmapFactory.decodeFile(pFile.absolutePath)
-                        if (parentBitmap != null) {
-                            val deltaZ = zoom - pZoom
-                            if (deltaZ == 0) {
-                                memoryCache.put(cacheKey, parentBitmap.asImageBitmap())
-                            } else {
-                                val subGridSize = 1 shl deltaZ
-                                val subSize = (256 / subGridSize).coerceAtLeast(1)
+                        parentBitmap = BitmapFactory.decodeFile(pFile.absolutePath)
+                    }
 
-                                val subX = tileX % subGridSize
-                                val subY = tileY % subGridSize
-
-                                val cropX = (subX * subSize).coerceIn(0, 256 - subSize)
-                                val cropY = (subY * subSize).coerceIn(0, 256 - subSize)
-
-                                val croppedBitmap = Bitmap.createBitmap(parentBitmap, cropX, cropY, subSize, subSize)
-                                val scaledBitmap = Bitmap.createScaledBitmap(croppedBitmap, 256, 256, true)
-                                memoryCache.put(cacheKey, scaledBitmap.asImageBitmap())
+                    // 2. Fallback to bundled assets
+                    if (parentBitmap == null) {
+                        try {
+                            val assetBitmap = context.assets.open("tiles_topo/$pZoom/$pX/$pY.png").use { stream ->
+                                BitmapFactory.decodeStream(stream)
                             }
-                            notifyTileCacheUpdated()
-                            return@launch
+                            if (assetBitmap != null) {
+                                parentBitmap = assetBitmap
+                            }
+                        } catch (_: Exception) {}
+                    }
+
+                    if (parentBitmap != null) {
+                        val deltaZ = zoom - pZoom
+                        if (deltaZ == 0) {
+                            memoryCache.put(cacheKey, parentBitmap.asImageBitmap())
+                        } else {
+                            val subGridSize = 1 shl deltaZ
+                            val subSize = (256 / subGridSize).coerceAtLeast(1)
+
+                            val subX = tileX % subGridSize
+                            val subY = tileY % subGridSize
+
+                            val cropX = (subX * subSize).coerceIn(0, 256 - subSize)
+                            val cropY = (subY * subSize).coerceIn(0, 256 - subSize)
+
+                            val croppedBitmap = Bitmap.createBitmap(parentBitmap, cropX, cropY, subSize, subSize)
+                            val scaledBitmap = Bitmap.createScaledBitmap(croppedBitmap, 256, 256, true)
+                            memoryCache.put(cacheKey, scaledBitmap.asImageBitmap())
                         }
+                        notifyTileCacheUpdated()
+                        return@launch
                     }
                     pZoom--
                     pX /= 2
@@ -174,82 +166,6 @@ object OsmTileManager {
         return null
     }
 
-    /**
-     * Programmatically downloads OSM tiles for Ireland across specified zoom levels and saves to app files directory.
-     */
-    suspend fun downloadIrelandTiles(
-        context: Context,
-        zoomLevels: List<Int> = listOf(8, 9, 10, 11, 12, 13, 14),
-        onProgress: (Int, Int) -> Unit = { _, _ -> }
-    ): Int = withContext(Dispatchers.IO) {
-        val totalTilesList = mutableListOf<Triple<Int, Int, Int>>()
-
-        for (z in zoomLevels) {
-            val minX = lonToTileX(IRELAND_MIN_LON, z)
-            val maxX = lonToTileX(IRELAND_MAX_LON, z)
-            val minY = latToTileY(IRELAND_MAX_LAT, z)
-            val maxY = latToTileY(IRELAND_MIN_LAT, z)
-
-            for (x in minX..maxX) {
-                for (y in minY..maxY) {
-                    totalTilesList.add(Triple(z, x, y))
-                }
-            }
-        }
-
-        val total = totalTilesList.size
-        var downloaded = 0
-        var successCount = 0
-
-        Log.i("OsmTileManager", "Starting download of $total tiles for Ireland across zooms $zoomLevels")
-
-        for (tile in totalTilesList) {
-            val (z, x, y) = tile
-            val tileDir = File(context.filesDir, "tiles/$z/$x")
-            if (!tileDir.exists()) tileDir.mkdirs()
-
-            val tileFile = File(tileDir, "$y.png")
-            if (!tileFile.exists() || tileFile.length() == 0L) {
-                try {
-                    //val tileUrl = "https://tile.openstreetmap.org/$z/$x/$y.png"
-                    val subdomains = arrayOf("a", "b", "c")
-                    val server = subdomains[(x + y) % 3]
-                    val tileUrl = "https://$server.tile.opentopomap.org/$z/$x/$y.png"
-                    val conn = URL(tileUrl).openConnection() as HttpURLConnection
-                    conn.setRequestProperty("User-Agent", "HikingTool/1.0 (Android PDR Diagnostic App)")
-                    conn.connectTimeout = 8000
-                    conn.readTimeout = 8000
-
-                    if (conn.responseCode == 200) {
-                        conn.inputStream.use { input ->
-                            FileOutputStream(tileFile).use { output ->
-                                input.copyTo(output)
-                            }
-                        }
-                        if (tileFile.length() > 0) successCount++
-                    } else {
-                        Log.w("OsmTileManager", "HTTP ${conn.responseCode} for tile $z/$x/$y")
-                    }
-                } catch (e: Exception) {
-                    Log.e("OsmTileManager", "Failed tile $z/$x/$y: ${e.message}")
-                }
-            } else {
-                successCount++
-            }
-            downloaded++
-            onProgress(downloaded, total)
-        }
-
-        clearCache()
-        TileDownloadManifest.markIrelandDownloaded(context)
-        Log.i("OsmTileManager", "Completed tile downloads. Successfully ready: $successCount / $total")
-        return@withContext successCount
-    }
-
-    /**
-     * Programmatically downloads OSM tiles for a specific Route area (with 1km buffer)
-     * across specified zoom levels and saves to local file storage.
-     */
     suspend fun downloadRouteAreaTiles(
         context: Context,
         route: Route,
@@ -270,7 +186,6 @@ object OsmTileManager {
             if (wp.y > maxY) maxY = wp.y
         }
 
-        // Add 1km safety buffer around route
         minX -= 1000.0
         maxX += 1000.0
         minY -= 1000.0
@@ -302,8 +217,9 @@ object OsmTileManager {
         val total = totalTilesList.size
         var downloaded = 0
         var successCount = 0
+        var consecutiveErrors = 0
 
-        Log.i("OsmTileManager", "Downloading $total route area tiles for '${route.name}' across zooms $zoomLevels")
+        Log.i("OsmTileManager", "Background downloading $total route tiles for '${route.name}'")
 
         for (tile in totalTilesList) {
             val (z, x, y) = tile
@@ -317,22 +233,39 @@ object OsmTileManager {
                     val server = subdomains[(x + y) % 3]
                     val tileUrl = "https://$server.tile.opentopomap.org/$z/$x/$y.png"
                     val conn = URL(tileUrl).openConnection() as HttpURLConnection
-                    conn.setRequestProperty("User-Agent", "HikingTool/1.0 (Android PDR Diagnostic App)")
+                    conn.setRequestProperty("User-Agent", "IrishHike/2.0 (Android Hillwalking App; polite-background-fetch)")
                     conn.connectTimeout = 8000
                     conn.readTimeout = 8000
 
-                    if (conn.responseCode == 200) {
-                        conn.inputStream.use { input ->
-                            FileOutputStream(tileFile).use { output ->
-                                input.copyTo(output)
+                    when (conn.responseCode) {
+                        200 -> {
+                            conn.inputStream.use { input ->
+                                FileOutputStream(tileFile).use { output ->
+                                    input.copyTo(output)
+                                }
                             }
+                            if (tileFile.length() > 0) {
+                                successCount++
+                                consecutiveErrors = 0
+                            }
+                            delay(80L)
                         }
-                        if (tileFile.length() > 0) successCount++
-
-                        delay(60L) // Polite 60ms pause between tile requests
+                        429, 503 -> {
+                            consecutiveErrors++
+                            Log.w("OsmTileManager", "Server throttling HTTP ${conn.responseCode} on $z/$x/$y. Backing off 8s...")
+                            if (consecutiveErrors >= 3) {
+                                Log.e("OsmTileManager", "Throttled repeatedly. Halting download batch to respect server policy.")
+                                break
+                            }
+                            delay(8000L)
+                        }
+                        else -> {
+                            Log.w("OsmTileManager", "HTTP ${conn.responseCode} for tile $z/$x/$y")
+                            delay(100L)
+                        }
                     }
                 } catch (e: Exception) {
-                    Log.e("OsmTileManager", "Failed route tile $z/$x/$y: ${e.message}")
+                    Log.e("OsmTileManager", "Failed tile $z/$x/$y: ${e.message}")
                 }
             } else {
                 successCount++
@@ -350,17 +283,11 @@ object OsmTileManager {
 
 object TileDownloadManifest {
     private val downloadedRoutes = mutableSetOf<String>()
-    private var irelandDownloaded = false
     private var isLoaded = false
 
     fun isRouteDownloaded(context: Context, routeName: String): Boolean {
         ensureLoaded(context)
         return downloadedRoutes.contains(routeName)
-    }
-
-    fun isIrelandDownloaded(context: Context): Boolean {
-        ensureLoaded(context)
-        return irelandDownloaded
     }
 
     fun markRouteDownloaded(context: Context, routeName: String) {
@@ -369,17 +296,10 @@ object TileDownloadManifest {
         save(context)
     }
 
-    fun markIrelandDownloaded(context: Context) {
-        ensureLoaded(context)
-        irelandDownloaded = true
-        save(context)
-    }
-
     private fun ensureLoaded(context: Context) {
         if (isLoaded) return
         try {
             val prefs = context.getSharedPreferences("osm_tile_manifest", Context.MODE_PRIVATE)
-            irelandDownloaded = prefs.getBoolean("ireland_downloaded", false)
             val set = prefs.getStringSet("downloaded_routes", emptySet()) ?: emptySet()
             downloadedRoutes.clear()
             downloadedRoutes.addAll(set)
@@ -391,7 +311,6 @@ object TileDownloadManifest {
         try {
             val prefs = context.getSharedPreferences("osm_tile_manifest", Context.MODE_PRIVATE)
             prefs.edit()
-                .putBoolean("ireland_downloaded", irelandDownloaded)
                 .putStringSet("downloaded_routes", downloadedRoutes.toSet())
                 .apply()
         } catch (_: Exception) {}

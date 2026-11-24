@@ -5,13 +5,13 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.irishhike.model.Waypoint
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.StringReader
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 
 object RouteParser {
-    /**
-     * Queries OpenableColumns.DISPLAY_NAME via context.contentResolver when given a content:// URI.
-     * Extracts the display name and strips the extension (e.g. "glounthaune.csv" -> "glounthaune").
-     */
+
     fun extractRouteNameFromUri(context: Context, uri: Uri, fallbackName: String? = null): String {
         var displayName: String? = null
         if (uri.scheme == "content") {
@@ -30,9 +30,7 @@ object RouteParser {
                         }
                     }
                 }
-            } catch (_: Exception) {
-                // Fallback to uri.lastPathSegment or fallbackName if query fails
-            }
+            } catch (_: Exception) {}
         }
         if (displayName.isNullOrBlank()) {
             displayName = fallbackName ?: uri.lastPathSegment
@@ -43,18 +41,66 @@ object RouteParser {
         return displayName.substringBeforeLast(".")
     }
 
-    fun extractRouteNameFromUri(context: Context, uriString: String, fallbackName: String? = null): String {
-        return try {
-            val uri = Uri.parse(uriString)
-            extractRouteNameFromUri(context, uri, fallbackName)
-        } catch (e: Exception) {
-            (fallbackName ?: uriString.substringAfterLast("/")).substringBeforeLast(".")
+    fun parseContent(content: String): List<Waypoint> {
+        val trimmed = content.trim()
+        return if (trimmed.startsWith("<")) {
+            parseGpxString(trimmed)
+        } else {
+            parseCsv(trimmed)
         }
     }
 
-    /**
-     * Parses CSV route content into a list of Waypoints.
-     */
+    fun parseGpxString(gpxContent: String): List<Waypoint> {
+        val waypoints = mutableListOf<Waypoint>()
+        try {
+            val dbFactory = DocumentBuilderFactory.newInstance()
+            dbFactory.isNamespaceAware = true
+            val dBuilder = dbFactory.newDocumentBuilder()
+            val doc = dBuilder.parse(gpxContent.byteInputStream())
+            doc.documentElement.normalize()
+
+            var pointList = doc.getElementsByTagName("rtept")
+            if (pointList.length == 0) {
+                pointList = doc.getElementsByTagName("wpt")
+            }
+            if (pointList.length == 0) {
+                pointList = doc.getElementsByTagName("trkpt")
+            }
+
+            for (i in 0 until pointList.length) {
+                val node = pointList.item(i)
+                if (node is Element) {
+                    val lat = node.getAttribute("lat").toDoubleOrNull() ?: continue
+                    val lon = node.getAttribute("lon").toDoubleOrNull() ?: continue
+
+                    var name = "WP ${i + 1}"
+                    val nameNodes = node.getElementsByTagName("name")
+                    if (nameNodes.length > 0) {
+                        name = nameNodes.item(0).textContent.trim().ifBlank { name }
+                    }
+
+                    var altitude = 0.0
+                    val eleNodes = node.getElementsByTagName("ele")
+                    if (eleNodes.length > 0) {
+                        altitude = eleNodes.item(0).textContent.trim().toDoubleOrNull() ?: 0.0
+                    }
+
+                    waypoints.add(
+                        Waypoint.fromLatLon(
+                            name = name,
+                            lat = lat,
+                            lon = lon,
+                            altitude = altitude
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return waypoints
+    }
+
     fun parseCsv(csvContent: String): List<Waypoint> {
         val waypoints = mutableListOf<Waypoint>()
         val reader = BufferedReader(StringReader(csvContent))

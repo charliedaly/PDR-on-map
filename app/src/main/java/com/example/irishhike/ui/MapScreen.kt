@@ -21,11 +21,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -85,9 +84,8 @@ import com.example.irishhike.ui.map.MapLayerDrawers.drawRouteLegsLayer
 import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
 import com.example.irishhike.util.OsmTileManager
-import com.example.irishhike.util.TileDownloadManifest
+import com.example.irishhike.util.SunPositionUtils
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -111,6 +109,9 @@ fun MapScreen(
     route: Route?,
     breadcrumbs: List<Breadcrumb>,
     activeEkfState: EkfState,
+    isTracking: Boolean = false,
+    isPlaybackActive: Boolean = false,
+    onToggleTracking: () -> Unit = {},
     currentTargetWaypoint: Waypoint? = null,
     mapConfig: MapConfig = MapConfig(),
     breadcrumbConfig: BreadcrumbConfig = BreadcrumbConfig(),
@@ -135,6 +136,13 @@ fun MapScreen(
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+
+    // Auto-frame route when loaded
+    LaunchedEffect(route?.name) {
+        zoomScale = 1f
+        panOffset = Offset.Zero
+        viewportTracker.updateAll(route = route, breadcrumbs = breadcrumbs, activeEkfState = activeEkfState)
+    }
 
     var transitionProgress by remember { mutableFloatStateOf(1.0f) }
     var previousLegState by remember { mutableStateOf<Leg?>(null) }
@@ -413,7 +421,6 @@ fun MapScreen(
         Canvas(modifier = Modifier.fillMaxSize()) {
             if (OsmTileManager.tileCacheVersion.intValue < 0) return@Canvas
 
-            // Construct unified camera
             val camera = MapCamera(
                 widthPx = size.width,
                 heightPx = size.height,
@@ -431,7 +438,7 @@ fun MapScreen(
                 )
             )
 
-            // 1. Draw OSM Offline Background Tiles Layer
+            // 1. Draw OSM Offline Background Tiles
             if (mapConfig.showOsmBackground) {
                 drawOsmTilesLayer(
                     camera = camera,
@@ -443,7 +450,7 @@ fun MapScreen(
                 )
             }
 
-            // 2. Draw Metric Gridlines Layer
+            // 2. Draw Metric Gridlines
             drawGridlinesLayer(
                 camera = camera,
                 textMeasurer = textMeasurer,
@@ -451,7 +458,7 @@ fun MapScreen(
                 show100mGrid = show100mGrid
             )
 
-            // 3. Draw Route Lines Layer
+            // 3. Draw Route Lines
             if (route != null) {
                 drawRouteLegsLayer(
                     camera = camera,
@@ -747,7 +754,6 @@ fun MapScreen(
                     cornerRadius = CornerRadius(6f, 6f)
                 )
 
-                // Fixed: Explicit parameter names used for drawLine
                 drawLine(
                     color = Color(0xFF38BDF8),
                     start = Offset(gaugeX, zoomToGaugeY(10f)),
@@ -825,24 +831,43 @@ fun MapScreen(
             }
         }
 
-        // Floating Compass Button
+        // --- UPPER LEFT CORNER: Compass Rose & Dynamic Sundial Widget ---
         val legBearing = if (activeLeg != null) activeLeg.start.bearingTo(activeLeg.target) else null
-        CompassRoseButton(
-            isLegView = isLegView,
-            legBearingDeg = legBearing,
-            onClick = {
-                if (activeLeg != null) {
-                    zoomScale = 1f
-                    panOffset = Offset.Zero
-                    onUpdateMapConfig { it.copy(isLegView = !it.isLegView) }
-                } else {
-                    Toast.makeText(context, "Load a route to enable Leg View", Toast.LENGTH_SHORT).show()
-                }
-            },
+        val showSunDial = (isTracking || isPlaybackActive) && activeEkfState.isInitializedWithGps
+
+        Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(10.dp)
-        )
+                .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CompassRoseButton(
+                isLegView = isLegView,
+                legBearingDeg = legBearing,
+                onClick = {
+                    if (activeLeg != null) {
+                        zoomScale = 1f
+                        panOffset = Offset.Zero
+                        onUpdateMapConfig { it.copy(isLegView = !it.isLegView) }
+                    } else {
+                        Toast.makeText(context, "Load a route to enable Leg View", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
+
+            if (showSunDial) {
+                // Convert metric coordinates to WGS84 for solar calculation
+                val (lat, lon) = CoordinateUtils.metricToLatLon(activeEkfState.position.value)
+                val sunPos = SunPositionUtils.calculateSunPosition(lat, lon, activeEkfState.timestampMs)
+
+                SundialWidget(
+                    sunPosition = sunPos,
+                    isLegView = isLegView,
+                    legBearingDeg = legBearing
+                )
+            }
+        }
 
         // Color Legend Overlay Card
         if (breadcrumbConfig.showBreadcrumbs && validBreadcrumbs.isNotEmpty() && (breadcrumbConfig.colorMode == BreadcrumbColorMode.SPEED || breadcrumbConfig.colorMode == BreadcrumbColorMode.STRIDE)) {
@@ -894,32 +919,66 @@ fun MapScreen(
             }
         }
 
-        // Lower Right Corner Controls
+        // --- LOWER RIGHT CORNER: Red Tracking Button to the left of Rectangle Fit View ---
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(8.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // Obvious Red Tracking Button (To the left of Rectangle Fit View)
+            Surface(
+                onClick = onToggleTracking,
+                shape = CircleShape,
+                color = if (isTracking) Color(0xFFDC2626) else Color(0xFFEF4444),
+                border = BorderStroke(2.dp, if (isTracking) Color.White else Color(0xFF991B1B)),
+                shadowElevation = 6.dp,
+                modifier = Modifier.size(52.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (isTracking) {
+                        // White square for Stop Recording
+                        Canvas(modifier = Modifier.size(17.dp)) {
+                            drawRect(color = Color.White)
+                        }
+                    } else {
+                        // White circle for Start Recording
+                        Canvas(modifier = Modifier.size(19.dp)) {
+                            drawCircle(color = Color.White)
+                        }
+                    }
+                }
+            }
+
+            // Rectangle Fit-View Button (Frame Icon)
             if (zoomScale != 1f || panOffset != Offset.Zero) {
-                Button(
+                Surface(
                     onClick = {
                         zoomScale = 1f
                         panOffset = Offset.Zero
                     },
-                    shape = RoundedCornerShape(6.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f))
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                    modifier = Modifier.size(38.dp)
                 ) {
-                    Text("Fit All", style = MaterialTheme.typography.labelSmall)
+                    Box(contentAlignment = Alignment.Center) {
+                        Canvas(modifier = Modifier.size(17.dp, 12.dp)) {
+                            drawRect(
+                                color = Color.White,
+                                style = Stroke(width = 2.dp.toPx())
+                            )
+                        }
+                    }
                 }
             }
 
+            // Settings Gear
             IconButton(
                 onClick = { showSettingsDialog = true },
                 modifier = Modifier
                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f), CircleShape)
-                    .size(36.dp)
+                    .size(38.dp)
             ) {
                 Text("⚙", fontSize = 18.sp)
             }
@@ -966,12 +1025,10 @@ fun MapScreen(
                             1 -> BreadcrumbsSettingsTab(breadcrumbConfig, onUpdateBreadcrumbConfig)
                             2 -> AudioSettingsTab(hikeConfig, onUpdateHikeConfig)
                             3 -> NavigationSettingsTab(
-                                context = context,
-                                route = route,
-                                currentIntervalMs = mapConfig.gpsPollingIntervalMs,
-                                onIntervalSelected = onIntervalSelected,
                                 hikeConfig = hikeConfig,
-                                onUpdateHikeConfig = onUpdateHikeConfig
+                                onUpdateHikeConfig = onUpdateHikeConfig,
+                                currentIntervalMs = mapConfig.gpsPollingIntervalMs,
+                                onIntervalSelected = onIntervalSelected
                             )
                             4 -> DevSettingsTab(mapConfig, onUpdateMapConfig, onLoadTelemetryTrack)
                         }
@@ -982,6 +1039,101 @@ fun MapScreen(
                         Text("Close", fontWeight = FontWeight.Bold)
                     }
                 }
+            )
+        }
+    }
+}
+
+/**
+ * Sundial Widget showing sun bearing and cast shadow.
+ */
+@Composable
+private fun SundialWidget(
+    sunPosition: com.example.irishhike.util.SunPosition,
+    isLegView: Boolean,
+    legBearingDeg: Double?,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = CircleShape,
+        color = Color(0xFF0F172A).copy(alpha = 0.90f),
+        border = BorderStroke(1.5.dp, if (sunPosition.isAboveHorizon) Color(0xFFFBBF24) else Color(0xFF475569)),
+        shadowElevation = 4.dp,
+        modifier = modifier.size(50.dp)
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.size(42.dp)) {
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val r = size.width / 2f - 4f
+
+                // In Leg View, rotate sun angle to match rotated screen
+                val effectiveSunAzimuth = if (isLegView && legBearingDeg != null) {
+                    sunPosition.azimuthDeg - legBearingDeg
+                } else {
+                    sunPosition.azimuthDeg
+                }
+
+                val sunRad = Math.toRadians(effectiveSunAzimuth)
+                val shadowRad = Math.toRadians(effectiveSunAzimuth + 180.0)
+
+                // 1. Draw Dial face circle
+                drawCircle(color = Color(0xFF1E293B), radius = r, center = Offset(cx, cy))
+
+                if (sunPosition.isAboveHorizon) {
+                    // 2. Draw cast shadow extending away from the sun
+                    // Shadow length scales inversely with sun elevation (longer shadows when sun is low)
+                    val shadowLength = (r * (1.0 - (sunPosition.elevationDeg / 90.0).coerceIn(0.2, 0.85))).toFloat()
+                    val shadowX = cx + (shadowLength * sin(shadowRad)).toFloat()
+                    val shadowY = cy - (shadowLength * cos(shadowRad)).toFloat()
+
+                    drawLine(
+                        color = Color.Black.copy(alpha = 0.85f),
+                        start = Offset(cx, cy),
+                        end = Offset(shadowX, shadowY),
+                        strokeWidth = 3f,
+                        cap = androidx.compose.ui.graphics.StrokeCap.Round
+                    )
+
+                    // 3. Draw Sun Indicator on perimeter
+                    val sunX = cx + (r * sin(sunRad)).toFloat()
+                    val sunY = cy - (r * cos(sunRad)).toFloat()
+
+                    drawCircle(color = Color(0xFFFBBF24), radius = 4f, center = Offset(sunX, sunY))
+                    drawCircle(color = Color(0xFFFEF08A), radius = 2f, center = Offset(sunX, sunY))
+                } else {
+                    // Sun is below horizon: Draw subtle night moon icon
+                    val moonX = cx + (r * sin(sunRad)).toFloat()
+                    val moonY = cy - (r * cos(sunRad)).toFloat()
+                    drawCircle(color = Color(0xFF94A3B8), radius = 3f, center = Offset(moonX, moonY))
+                }
+
+                // Center gnomon pin
+                drawCircle(color = Color(0xFF94A3B8), radius = 3.5f, center = Offset(cx, cy))
+                drawCircle(color = Color.White, radius = 2f, center = Offset(cx, cy))
+            }
+
+            // Elevation angle or status label
+            val text = if (sunPosition.isAboveHorizon) {
+                "%.0f°".format(sunPosition.elevationDeg)
+            } else {
+                "Dusk"
+            }
+
+            Text(
+                text = text,
+                style = TextStyle(
+                    color = if (sunPosition.isAboveHorizon) Color(0xFFFBBF24) else Color(0xFF94A3B8),
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                ),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 3.dp)
             )
         }
     }
@@ -1088,6 +1240,18 @@ private fun CompassRoseButton(
                     .padding(bottom = 3.dp)
             )
         }
+    }
+}
+
+private fun formatGridLabel(coordMeters: Int, power: Int): String {
+    val localMeters = (coordMeters % 100000).let { if (it < 0) it + 100000 else it }
+    return when (power) {
+        0 -> String.format(Locale.US, "%05d", localMeters)
+        1 -> String.format(Locale.US, "%04d", localMeters / 10)
+        2 -> String.format(Locale.US, "%03d", localMeters / 100)
+        3 -> String.format(Locale.US, "%02d", (localMeters / 1000) % 100)
+        4 -> String.format(Locale.US, "%d0", (localMeters / 10000) % 10)
+        else -> String.format(Locale.US, "%d", coordMeters / 1000)
     }
 }
 
@@ -1326,7 +1490,6 @@ private fun AudioSettingsTab(
     onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // --- Navigation Presets (1-Tap Selection) ---
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Navigation & Terrain Profile", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
             Text("Choose a preset tuned for your terrain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1472,12 +1635,10 @@ private fun AudioSettingsTab(
 
 @Composable
 private fun NavigationSettingsTab(
-    context: android.content.Context,
-    route: Route?,
-    currentIntervalMs: Long,
-    onIntervalSelected: (Long) -> Unit,
     hikeConfig: HikeConfig,
-    onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit
+    onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit,
+    currentIntervalMs: Long,
+    onIntervalSelected: (Long) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1517,86 +1678,6 @@ private fun NavigationSettingsTab(
                 FilterChip(selected = currentIntervalMs == 2000L, onClick = { onIntervalSelected(2000L) }, label = { Text("2s") })
                 FilterChip(selected = currentIntervalMs == 5000L, onClick = { onIntervalSelected(5000L) }, label = { Text("5s") })
                 FilterChip(selected = currentIntervalMs == 10000L, onClick = { onIntervalSelected(10000L) }, label = { Text("10s") })
-            }
-        }
-
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Download Offline Ireland Tiles:", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-            Text("Fetch OpenStreetMap tiles for Ireland (zooms 8-14)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-            var isDownloading by remember { mutableStateOf(false) }
-            var progressText by remember { mutableStateOf("") }
-            val coroutineScope = rememberCoroutineScope()
-
-            val isIrelandFullyCached = TileDownloadManifest.isIrelandDownloaded(context)
-
-            Button(
-                onClick = {
-                    isDownloading = true
-                    coroutineScope.launch {
-                        val count = OsmTileManager.downloadIrelandTiles(context, listOf(8, 9, 10, 11, 12, 13, 14)) { current, total ->
-                            progressText = "$current / $total"
-                        }
-                        isDownloading = false
-                        Toast.makeText(context, "Downloaded $count Ireland map tiles for offline use!", Toast.LENGTH_LONG).show()
-                    }
-                },
-                enabled = !isDownloading,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isIrelandFullyCached) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = when {
-                        isDownloading -> "Downloading ($progressText)..."
-                        isIrelandFullyCached -> "✓ Ireland Base Map Cached"
-                        else -> "Download Ireland Map Tiles"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White
-                )
-            }
-        }
-
-        if (route != null && route.waypoints.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Download Route Area Map Tiles:", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text("Fetch high-res tiles for '${route.name}' (zooms 10-18)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                var isDownloadingRoute by remember { mutableStateOf(false) }
-                var routeProgressText by remember { mutableStateOf("") }
-                val coroutineScope = rememberCoroutineScope()
-
-                val isRouteFullyCached = TileDownloadManifest.isRouteDownloaded(context, route.name)
-
-                Button(
-                    onClick = {
-                        isDownloadingRoute = true
-                        coroutineScope.launch {
-                            val count = OsmTileManager.downloadRouteAreaTiles(context, route, listOf(10, 11, 12, 13, 14, 15, 16, 17)) { current, total ->
-                                routeProgressText = "$current / $total"
-                            }
-                            isDownloadingRoute = false
-                            Toast.makeText(context, "Downloaded $count tiles for route '${route.name}'!", Toast.LENGTH_LONG).show()
-                        }
-                    },
-                    enabled = !isDownloadingRoute,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isRouteFullyCached) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = when {
-                            isDownloadingRoute -> "Downloading Route ($routeProgressText)..."
-                            isRouteFullyCached -> "✓ Route Area Tiles Cached"
-                            else -> "Download Route Area Tiles"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White
-                    )
-                }
             }
         }
     }

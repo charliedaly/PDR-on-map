@@ -4,6 +4,8 @@ import com.example.irishhike.data.EkfState
 import com.example.irishhike.data.Estimate
 import com.example.irishhike.data.Vector2D
 import java.io.File
+import kotlin.math.atan2
+import kotlin.math.hypot
 
 class TelemetryRecorder {
     private val events = mutableListOf<TelemetryEvent>()
@@ -15,6 +17,7 @@ class TelemetryRecorder {
         accuracyMeters: Float,
         activeIntervalMs: Long,
         timestampMs: Long = System.currentTimeMillis(),
+        altitudeMeters: Double = 0.0,
         recordedEkfState: EkfState? = null
     ) {
         events.add(
@@ -24,6 +27,7 @@ class TelemetryRecorder {
                 longitude = longitude,
                 accuracyMeters = accuracyMeters,
                 activeIntervalMs = activeIntervalMs,
+                altitudeMeters = altitudeMeters,
                 recordedEkfState = recordedEkfState
             )
         )
@@ -72,16 +76,16 @@ class TelemetryRecorder {
     @Synchronized
     fun toCsvString(): String {
         val sb = StringBuilder()
-        sb.append("# TELEMETRY_FORMAT_V2\n")
+        sb.append("# TELEMETRY_FORMAT_V3\n")
         events.forEach { event ->
             val ekf = event.recordedEkfState
             val ekfSuffix = if (ekf != null) {
-                ",${ekf.position.value.x},${ekf.position.value.y},${ekf.velocity.value.x},${ekf.velocity.value.y},${ekf.strideLengthMeters.value},${ekf.compassBiasRad.value},${ekf.position.variance}"
+                ",${ekf.position.value.x},${ekf.position.value.y},${ekf.velocity.value.x},${ekf.velocity.value.y},${ekf.strideLengthMeters.value},${ekf.compassBiasRad.value},${ekf.position.variance},${ekf.altitudeMeters}"
             } else ""
 
             when (event) {
                 is TelemetryEvent.GpsFixEvent -> {
-                    sb.append("GPS,${event.timestampMs},${event.latitude},${event.longitude},${event.accuracyMeters},${event.activeIntervalMs}$ekfSuffix\n")
+                    sb.append("GPS,${event.timestampMs},${event.latitude},${event.longitude},${event.altitudeMeters},${event.accuracyMeters},${event.activeIntervalMs}$ekfSuffix\n")
                 }
                 is TelemetryEvent.StepDetectedEvent -> {
                     sb.append("STEP,${event.timestampMs},${event.headingRawRad}$ekfSuffix\n")
@@ -114,21 +118,43 @@ class TelemetryRecorder {
     companion object {
         fun fromCsvString(csvString: String): List<TelemetryEvent> {
             val list = mutableListOf<TelemetryEvent>()
+            var isV3 = false
+
             csvString.lines().forEach { rawLine ->
                 val line = rawLine.trim()
+                if (line == "# TELEMETRY_FORMAT_V3") {
+                    isV3 = true
+                    return@forEach
+                }
                 if (line.isEmpty() || line.startsWith("#")) return@forEach
 
                 val tokens = line.split(",").map { it.trim() }
                 if (tokens.size > 1) {
                     when (tokens[0]) {
                         "GPS" -> {
-                            if (tokens.size >= 6) {
+                            if (isV3 && tokens.size >= 7) {
+                                // V3 format: GPS,timestamp,lat,lon,alt,accuracy,interval,...
+                                val ekfState = parseEkfStateFromTokens(tokens, startIndex = 7)
+                                list.add(
+                                    TelemetryEvent.GpsFixEvent(
+                                        timestampMs = tokens[1].toLong(),
+                                        latitude = tokens[2].toDouble(),
+                                        longitude = tokens[3].toDouble(),
+                                        altitudeMeters = tokens[4].toDoubleOrNull() ?: 0.0,
+                                        accuracyMeters = tokens[5].toFloat(),
+                                        activeIntervalMs = tokens[6].toLong(),
+                                        recordedEkfState = ekfState
+                                    )
+                                )
+                            } else if (tokens.size >= 6) {
+                                // V2 backward-compatible: GPS,timestamp,lat,lon,accuracy,interval,...
                                 val ekfState = parseEkfStateFromTokens(tokens, startIndex = 6)
                                 list.add(
                                     TelemetryEvent.GpsFixEvent(
                                         timestampMs = tokens[1].toLong(),
                                         latitude = tokens[2].toDouble(),
                                         longitude = tokens[3].toDouble(),
+                                        altitudeMeters = 0.0,
                                         accuracyMeters = tokens[4].toFloat(),
                                         activeIntervalMs = tokens[5].toLong(),
                                         recordedEkfState = ekfState
@@ -176,12 +202,18 @@ class TelemetryRecorder {
                 val stride = tokens[startIndex + 4].toDouble()
                 val bias = tokens[startIndex + 5].toDouble()
                 val posVar = tokens[startIndex + 6].toDouble()
+                val alt = if (tokens.size >= startIndex + 8) tokens[startIndex + 7].toDoubleOrNull() ?: 0.0 else 0.0
+
+                val speed = hypot(velX, velY)
+                val bearing = if (speed > 0.1) atan2(velX, velY) else 0.0
 
                 EkfState(
                     position = Estimate(Vector2D(posX, posY), posVar),
                     velocity = Estimate(Vector2D(velX, velY), 0.1),
+                    bearingRad = Estimate(bearing, if (speed > 0.5) 0.01 else 0.05),
                     strideLengthMeters = Estimate(stride, 0.01),
                     compassBiasRad = Estimate(bias, 0.05),
+                    altitudeMeters = alt,
                     isInitializedWithGps = true
                 )
             } catch (e: Exception) {

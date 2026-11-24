@@ -1,5 +1,6 @@
 package com.example.irishhike.ui
 
+import android.graphics.Paint
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,15 +24,21 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -39,29 +46,38 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.irishhike.model.Location
 import com.example.irishhike.model.Route
 import com.example.irishhike.model.Waypoint
 import com.example.irishhike.ui.map.MapCamera
 import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
 import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
-import com.example.irishhike.util.OsmTileManager
+import com.example.irishhike.util.RouteReportExporter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.hypot
 import kotlin.math.round
 
@@ -70,7 +86,7 @@ enum class RouteEditorViewMode {
     SPREADSHEET
 }
 
-fun toIrishGridRef(x: Double, y: Double): String {
+fun toIrishGridRef(x: Double, y: Double, withSpaces: Boolean = false): String {
     val gridLetters = arrayOf(
         arrayOf('A', 'B', 'C', 'D', 'E'),
         arrayOf('F', 'G', 'H', 'J', 'K'),
@@ -88,21 +104,25 @@ fun toIrishGridRef(x: Double, y: Double): String {
     val eastingStr = localE.toString().padStart(5, '0')
     val northingStr = localN.toString().padStart(5, '0')
 
-    return "$letter$eastingStr$northingStr"
+    return if (withSpaces) "$letter $eastingStr $northingStr" else "$letter$eastingStr$northingStr"
 }
 
 @Composable
 fun SpreadsheetCell(
-    value: String,
-    onValueChange: (String) -> Unit,
+    initialValue: String,
+    onCommitValue: (String) -> Unit,
     modifier: Modifier = Modifier,
     keyboardType: KeyboardType = KeyboardType.Text
 ) {
+    var textBuffer by remember(initialValue) { mutableStateOf(initialValue) }
+    var isFocused by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+
     Surface(
         shape = RoundedCornerShape(4.dp),
-        color = Color(0xFF1E293B),
-        border = BorderStroke(1.dp, Color(0xFF334155)),
-        modifier = modifier.height(28.dp)
+        color = if (isFocused) Color(0xFF0F172A) else Color(0xFF1E293B),
+        border = BorderStroke(1.dp, if (isFocused) Color(0xFF38BDF8) else Color(0xFF334155)),
+        modifier = modifier.height(36.dp)
     ) {
         Box(
             modifier = Modifier
@@ -111,17 +131,30 @@ fun SpreadsheetCell(
             contentAlignment = Alignment.CenterStart
         ) {
             BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
+                value = textBuffer,
+                onValueChange = { textBuffer = it },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+                keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        focusManager.clearFocus()
+                        onCommitValue(textBuffer)
+                    }
+                ),
                 textStyle = TextStyle(
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     color = Color.White,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium
                 ),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focusState ->
+                        if (isFocused && !focusState.isFocused) {
+                            onCommitValue(textBuffer)
+                        }
+                        isFocused = focusState.isFocused
+                    }
             )
         }
     }
@@ -146,12 +179,11 @@ fun RouteEditorScreen(
             }
             list.add(initialRoute.legs.last().target)
             list
-        } else if (initialRoute != null) {
+        } else if (initialRoute != null && initialRoute.waypoints.isNotEmpty()) {
             initialRoute.waypoints
         } else {
             listOf(
-                Waypoint.fromMetric("Start", 306500.0, 192800.0, 280.0),
-                Waypoint.fromMetric("Target", 303240.0, 191720.0, 925.0)
+                Waypoint.fromMetric("Start", 112608.0, 83583.0, 150.0)
             )
         }
     }
@@ -159,13 +191,15 @@ fun RouteEditorScreen(
     var waypoints by remember { mutableStateOf(initialWaypoints) }
     var viewMode by remember { mutableStateOf(RouteEditorViewMode.MAP) }
     var selectedWaypointIndex by remember { mutableStateOf<Int?>(null) }
+    var waypointToEditInDialog by remember { mutableStateOf<Pair<Int, Waypoint>?>(null) }
+    var showExportMenu by remember { mutableStateOf(false) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var pendingCsvToSave by remember { mutableStateOf<String?>(null) }
-    var pendingRouteToSave by remember { mutableStateOf<Route?>(null) }
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv")
@@ -224,7 +258,6 @@ fun RouteEditorScreen(
             onBack()
         } else {
             pendingCsvToSave = csv
-            pendingRouteToSave = newRoute
             try {
                 createDocumentLauncher.launch("$routeName.csv")
             } catch (_: Exception) {
@@ -261,6 +294,52 @@ fun RouteEditorScreen(
                     }
                 },
                 actions = {
+                    // Export Menu (PDF Route Card & Map Image)
+                    Box {
+                        IconButton(onClick = { showExportMenu = true }) {
+                            Text("📄", fontSize = 16.sp)
+                        }
+                        DropdownMenu(
+                            expanded = showExportMenu,
+                            onDismissRequest = { showExportMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Export A4 Route Card (PDF)") },
+                                onClick = {
+                                    showExportMenu = false
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        val route = Route.createFromWaypoints(routeName, waypoints)
+                                        val pdfFile = RouteReportExporter.exportRouteCardPdf(context, route)
+                                        withContext(Dispatchers.Main) {
+                                            if (pdfFile != null) {
+                                                Toast.makeText(context, "Saved Route Card to:\n${pdfFile.name}", Toast.LENGTH_LONG).show()
+                                            } else {
+                                                Toast.makeText(context, "Failed exporting PDF", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Export Route Map (Image)") },
+                                onClick = {
+                                    showExportMenu = false
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        val route = Route.createFromWaypoints(routeName, waypoints)
+                                        val imgFile = RouteReportExporter.exportRouteMapImage(context, route)
+                                        withContext(Dispatchers.Main) {
+                                            if (imgFile != null) {
+                                                Toast.makeText(context, "Saved Map Image to:\n${imgFile.name}", Toast.LENGTH_LONG).show()
+                                            } else {
+                                                Toast.makeText(context, "Failed exporting image", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
                     IconButton(onClick = { handleSave(forceSaveAs = true) }) {
                         Text("💾+", fontSize = 16.sp, color = Color.White)
                     }
@@ -367,8 +446,22 @@ fun RouteEditorScreen(
                             waypoints = list
                             selectedWaypointIndex = segIndex + 1
                         },
+                        onPrependWaypoint = { newX, newY, alt ->
+                            val newWp = Waypoint.fromMetric("WP 0", newX, newY, alt)
+                            val list = waypoints.toMutableList()
+                            list.add(0, newWp)
+                            waypoints = list
+                            selectedWaypointIndex = 0
+                        },
+                        onAppendWaypoint = { newX, newY, alt ->
+                            val newWp = Waypoint.fromMetric("WP ${waypoints.size + 1}", newX, newY, alt)
+                            val list = waypoints.toMutableList()
+                            list.add(newWp)
+                            waypoints = list
+                            selectedWaypointIndex = list.lastIndex
+                        },
                         onDeleteWaypoint = { index ->
-                            if (waypoints.size > 2) {
+                            if (waypoints.size > 1) {
                                 val list = waypoints.toMutableList()
                                 list.removeAt(index)
                                 waypoints = list
@@ -384,28 +477,82 @@ fun RouteEditorScreen(
                 RouteEditorViewMode.SPREADSHEET -> {
                     SpreadsheetRouteEditor(
                         waypoints = waypoints,
-                        onWaypointsChange = { waypoints = it }
+                        onWaypointsChange = { waypoints = it },
+                        onEditWaypointInDialog = { idx, wp -> waypointToEditInDialog = idx to wp }
                     )
                 }
             }
         }
-    }
-}
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun RouteEditorScreen(
-    route: Route,
-    onSaveRoute: (Route) -> Unit,
-    onNavigateBack: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    RouteEditorScreen(
-        initialRoute = route,
-        onSaveRoute = { _, r -> onSaveRoute(r) },
-        onBack = onNavigateBack,
-        modifier = modifier
-    )
+        waypointToEditInDialog?.let { (idx, wp) ->
+            var editName by remember { mutableStateOf(wp.name) }
+            var editGridRef by remember { mutableStateOf(toIrishGridRef(wp.x, wp.y, withSpaces = false)) }
+            var editAlt by remember { mutableStateOf(wp.altitude.toInt().toString()) }
+
+            AlertDialog(
+                onDismissRequest = { waypointToEditInDialog = null },
+                title = { Text("Edit Waypoint", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = editName,
+                            onValueChange = { editName = it },
+                            label = { Text("Waypoint Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = editGridRef,
+                            onValueChange = { editGridRef = it },
+                            label = { Text("Irish Grid Ref (e.g. W7817473999)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = editAlt,
+                            onValueChange = { editAlt = it },
+                            label = { Text("Altitude (m)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val alt = editAlt.toDoubleOrNull() ?: wp.altitude
+                            val cleaned = editGridRef.trim().uppercase()
+                            val loc = try {
+                                CoordinateUtils.parseGridRefToLocation(cleaned, alt)
+                            } catch (_: Exception) {
+                                Location(wp.x, wp.y, alt)
+                            }
+
+                            val updated = Waypoint.fromMetric(
+                                name = editName.ifBlank { wp.name },
+                                x = if (loc.x > 0.0) loc.x else wp.x,
+                                y = if (loc.y > 0.0) loc.y else wp.y,
+                                altitude = alt
+                            )
+
+                            val list = waypoints.toMutableList()
+                            list[idx] = updated
+                            waypoints = list
+                            waypointToEditInDialog = null
+                        }
+                    ) {
+                        Text("Apply", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { waypointToEditInDialog = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+    }
 }
 
 @Composable
@@ -417,6 +564,8 @@ fun MapRouteEditor(
     onZoomPanChange: (Float, Offset) -> Unit,
     onWaypointMoved: (Int, Double, Double) -> Unit,
     onInsertWaypointOnSegment: (Int) -> Unit,
+    onPrependWaypoint: (Double, Double, Double) -> Unit,
+    onAppendWaypoint: (Double, Double, Double) -> Unit,
     onDeleteWaypoint: (Int) -> Unit,
     onSelectWaypoint: (Int) -> Unit,
     modifier: Modifier = Modifier
@@ -425,7 +574,7 @@ fun MapRouteEditor(
     var draggingIndex by remember { mutableStateOf<Int?>(null) }
 
     val sharedTilePaint = remember {
-        android.graphics.Paint().apply {
+        Paint().apply {
             isAntiAlias = true
             isFilterBitmap = true
         }
@@ -442,46 +591,56 @@ fun MapRouteEditor(
     val sharedPolyMatrix = remember { android.graphics.Matrix() }
 
     val textPaint = remember {
-        android.graphics.Paint().apply {
+        Paint().apply {
             color = android.graphics.Color.WHITE
             textSize = 28f
-            textAlign = android.graphics.Paint.Align.CENTER
+            textAlign = Paint.Align.CENTER
             isAntiAlias = true
             isFakeBoldText = true
         }
     }
     val plusTextPaint = remember {
-        android.graphics.Paint().apply {
+        Paint().apply {
             color = android.graphics.Color.WHITE
             textSize = 28f
-            textAlign = android.graphics.Paint.Align.CENTER
+            textAlign = Paint.Align.CENTER
             isAntiAlias = true
             isFakeBoldText = true
         }
     }
 
-    // Compute route bounding box
-    var minX = Double.MAX_VALUE
-    var maxX = -Double.MAX_VALUE
-    var minY = Double.MAX_VALUE
-    var maxY = -Double.MAX_VALUE
-    waypoints.forEach { wp ->
-        if (wp.x < minX) minX = wp.x
-        if (wp.x > maxX) maxX = wp.x
-        if (wp.y < minY) minY = wp.y
-        if (wp.y > maxY) maxY = wp.y
+    // Static stable bounds anchor: only updates when dragging is NOT active
+    var frozenBounds by remember { mutableStateOf<MetricBounds?>(null) }
+
+    if (draggingIndex == null) {
+        var minX = Double.MAX_VALUE
+        var maxX = -Double.MAX_VALUE
+        var minY = Double.MAX_VALUE
+        var maxY = -Double.MAX_VALUE
+        waypoints.forEach { wp ->
+            if (wp.x < minX) minX = wp.x
+            if (wp.x > maxX) maxX = wp.x
+            if (wp.y < minY) minY = wp.y
+            if (wp.y > maxY) maxY = wp.y
+        }
+        val padding = maxOf(400.0, maxOf(maxX - minX, maxY - minY) * 0.20)
+        frozenBounds = MetricBounds(
+            minX = minX - padding,
+            maxX = maxX + padding,
+            minY = minY - padding,
+            maxY = maxY + padding
+        )
     }
-    val padding = maxOf(250.0, maxOf(maxX - minX, maxY - minY) * 0.15)
-    val bounds = MetricBounds(
-        minX = minX - padding,
-        maxX = maxX + padding,
-        minY = minY - padding,
-        maxY = maxY + padding
-    )
+
+    val bounds = frozenBounds ?: MetricBounds(0.0, 1000.0, 0.0, 1000.0)
 
     val currentWaypoints by rememberUpdatedState(waypoints)
     val currentZoomScale by rememberUpdatedState(zoomScale)
     val currentPanOffset by rememberUpdatedState(panOffset)
+    val currentBounds by rememberUpdatedState(bounds)
+
+    val isLoop = currentWaypoints.size >= 3 &&
+            currentWaypoints.first().distanceTo(currentWaypoints.last()) < 25.0
 
     Box(modifier = modifier.fillMaxSize()) {
         Canvas(
@@ -491,8 +650,14 @@ fun MapRouteEditor(
                     awaitPointerEventScope {
                         var touchedWaypointIdx: Int? = null
                         var touchedPlusIdx: Int? = null
+                        var touchedStartPlus = false
+                        var touchedEndPlus = false
                         var downPos = Offset.Zero
                         var hasMoved = false
+
+                        // Anchor for drag delta calculation
+                        var dragStartWpMetric = Location(0.0, 0.0)
+                        var dragStartPointerPos = Offset.Zero
 
                         while (true) {
                             val event = awaitPointerEvent()
@@ -504,21 +669,58 @@ fun MapRouteEditor(
                                 zoomScale = currentZoomScale,
                                 panOffset = currentPanOffset,
                                 isLegView = false,
-                                baseBounds = bounds
+                                baseBounds = currentBounds
                             )
+
+                            // Fixed screen-space offset distance (1/10th of screen width)
+                            val extDistPx = (camera.widthPx * 0.12f).coerceIn(65f, 130f)
+                            var pStartPlus = Offset.Zero
+                            var pEndPlus = Offset.Zero
+                            var canExtendStart = false
+                            var canExtendEnd = false
+
+                            if (currentWaypoints.size == 1) {
+                                val p0 = camera.toScreenOffset(currentWaypoints[0].x, currentWaypoints[0].y)
+                                pStartPlus = Offset(p0.x - extDistPx, p0.y)
+                                pEndPlus = Offset(p0.x + extDistPx, p0.y)
+                                canExtendStart = true
+                                canExtendEnd = true
+                            } else if (!isLoop && currentWaypoints.size >= 2) {
+                                val p0 = camera.toScreenOffset(currentWaypoints[0].x, currentWaypoints[0].y)
+                                val p1 = camera.toScreenOffset(currentWaypoints[1].x, currentWaypoints[1].y)
+                                val dStart = p0 - p1
+                                val dStartLen = dStart.getDistance().coerceAtLeast(1f)
+                                pStartPlus = p0 + (dStart / dStartLen) * extDistPx
+                                canExtendStart = true
+
+                                val pLast = camera.toScreenOffset(currentWaypoints.last().x, currentWaypoints.last().y)
+                                val pPrev = camera.toScreenOffset(currentWaypoints[currentWaypoints.size - 2].x, currentWaypoints[currentWaypoints.size - 2].y)
+                                val dEnd = pLast - pPrev
+                                val dEndLen = dEnd.getDistance().coerceAtLeast(1f)
+                                pEndPlus = pLast + (dEnd / dEndLen) * extDistPx
+                                canExtendEnd = true
+                            }
 
                             if (activePointers.isEmpty()) {
                                 if (!hasMoved) {
-                                    if (touchedWaypointIdx != null) {
-                                        onSelectWaypoint(touchedWaypointIdx)
-                                    } else if (touchedPlusIdx != null) {
-                                        onInsertWaypointOnSegment(touchedPlusIdx)
-                                    } else {
-                                        onSelectWaypoint(-1)
+                                    when {
+                                        touchedWaypointIdx != null -> onSelectWaypoint(touchedWaypointIdx)
+                                        touchedStartPlus -> {
+                                            val loc = camera.toMetricLocation(pStartPlus)
+                                            onPrependWaypoint(loc.x, loc.y, currentWaypoints[0].altitude)
+                                        }
+                                        touchedEndPlus -> {
+                                            val loc = camera.toMetricLocation(pEndPlus)
+                                            onAppendWaypoint(loc.x, loc.y, currentWaypoints.last().altitude)
+                                        }
+                                        touchedPlusIdx != null -> onInsertWaypointOnSegment(touchedPlusIdx)
+                                        else -> onSelectWaypoint(-1)
                                     }
                                 }
                                 touchedWaypointIdx = null
                                 touchedPlusIdx = null
+                                touchedStartPlus = false
+                                touchedEndPlus = false
                                 draggingIndex = null
                                 hasMoved = false
                             } else if (activePointers.size == 1) {
@@ -530,17 +732,37 @@ fun MapRouteEditor(
                                     hasMoved = false
                                     touchedWaypointIdx = null
                                     touchedPlusIdx = null
+                                    touchedStartPlus = false
+                                    touchedEndPlus = false
 
+                                    // 1. Check existing waypoints (44px hit radius)
                                     for (i in currentWaypoints.indices.reversed()) {
                                         val p = camera.toScreenOffset(currentWaypoints[i].x, currentWaypoints[i].y)
                                         if (hypot((pointer.position.x - p.x).toDouble(), (pointer.position.y - p.y).toDouble()) <= 44.0) {
                                             touchedWaypointIdx = i
                                             draggingIndex = i
+                                            dragStartWpMetric = Location(currentWaypoints[i].x, currentWaypoints[i].y)
+                                            dragStartPointerPos = pointer.position
                                             break
                                         }
                                     }
 
-                                    if (touchedWaypointIdx == null) {
+                                    // 2. Check Start '+' extension
+                                    if (touchedWaypointIdx == null && canExtendStart) {
+                                        if (hypot((pointer.position.x - pStartPlus.x).toDouble(), (pointer.position.y - pStartPlus.y).toDouble()) <= 40.0) {
+                                            touchedStartPlus = true
+                                        }
+                                    }
+
+                                    // 3. Check End '+' extension
+                                    if (touchedWaypointIdx == null && !touchedStartPlus && canExtendEnd) {
+                                        if (hypot((pointer.position.x - pEndPlus.x).toDouble(), (pointer.position.y - pEndPlus.y).toDouble()) <= 40.0) {
+                                            touchedEndPlus = true
+                                        }
+                                    }
+
+                                    // 4. Check segment midpoint '+' nodes
+                                    if (touchedWaypointIdx == null && !touchedStartPlus && !touchedEndPlus) {
                                         for (i in 0 until currentWaypoints.size - 1) {
                                             val p1 = camera.toScreenOffset(currentWaypoints[i].x, currentWaypoints[i].y)
                                             val p2 = camera.toScreenOffset(currentWaypoints[i + 1].x, currentWaypoints[i + 1].y)
@@ -559,12 +781,14 @@ fun MapRouteEditor(
 
                                     if (hasMoved) {
                                         if (touchedWaypointIdx != null && touchedWaypointIdx in currentWaypoints.indices) {
-                                            // Unified inverse projection: converts screen touch directly to metric coordinates
-                                            val newLocation = camera.toMetricLocation(pointer.position)
+                                            // 1:1 Anchor delta drag (completely eliminates runaway feedback loop)
+                                            val dragDeltaScreen = pointer.position - dragStartPointerPos
+                                            val deltaXMetric = dragDeltaScreen.x / camera.currentScale
+                                            val deltaYMetric = -dragDeltaScreen.y / camera.currentScale
                                             onWaypointMoved(
                                                 touchedWaypointIdx,
-                                                round(newLocation.x),
-                                                round(newLocation.y)
+                                                round(dragStartWpMetric.x + deltaXMetric),
+                                                round(dragStartWpMetric.y + deltaYMetric)
                                             )
                                         } else {
                                             onZoomPanChange(currentZoomScale, currentPanOffset + delta)
@@ -576,6 +800,8 @@ fun MapRouteEditor(
                                 hasMoved = true
                                 touchedWaypointIdx = null
                                 touchedPlusIdx = null
+                                touchedStartPlus = false
+                                touchedEndPlus = false
                                 draggingIndex = null
 
                                 val p1 = activePointers[0]
@@ -618,7 +844,6 @@ fun MapRouteEditor(
                 baseBounds = bounds
             )
 
-            // Draw Unified Offline OSM Tiles Layer
             drawOsmTilesLayer(
                 camera = camera,
                 context = context,
@@ -628,7 +853,9 @@ fun MapRouteEditor(
                 sharedDstPoly = sharedDstPoly
             )
 
-            // Draw Route Segments with '+' Insertion Nodes
+            val extDistPx = (camera.widthPx * 0.12f).coerceIn(65f, 130f)
+
+            // Draw Route Segments
             for (i in 0 until waypoints.size - 1) {
                 val p1 = camera.toScreenOffset(waypoints[i].x, waypoints[i].y)
                 val p2 = camera.toScreenOffset(waypoints[i + 1].x, waypoints[i + 1].y)
@@ -653,6 +880,49 @@ fun MapRouteEditor(
                 drawCircle(color = Color(0xFF059669), radius = 17f, center = mid)
 
                 drawContext.canvas.nativeCanvas.drawText("+", mid.x, mid.y + 10f, plusTextPaint)
+            }
+
+            // Draw End Extension '+' nodes
+            if (waypoints.size == 1) {
+                val p0 = camera.toScreenOffset(waypoints[0].x, waypoints[0].y)
+                val pLeft = Offset(p0.x - extDistPx, p0.y)
+                val pRight = Offset(p0.x + extDistPx, p0.y)
+
+                drawLine(Color(0xFF10B981).copy(alpha = 0.7f), p0, pLeft, 4f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f))
+                drawCircle(Color(0xFF0F172A), 22f, pLeft)
+                drawCircle(Color.White, 19f, pLeft)
+                drawCircle(Color(0xFF059669), 16f, pLeft)
+                drawContext.canvas.nativeCanvas.drawText("+", pLeft.x, pLeft.y + 9f, plusTextPaint)
+
+                drawLine(Color(0xFF10B981).copy(alpha = 0.7f), p0, pRight, 4f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f))
+                drawCircle(Color(0xFF0F172A), 22f, pRight)
+                drawCircle(Color.White, 19f, pRight)
+                drawCircle(Color(0xFF059669), 16f, pRight)
+                drawContext.canvas.nativeCanvas.drawText("+", pRight.x, pRight.y + 9f, plusTextPaint)
+            } else if (!isLoop && waypoints.size >= 2) {
+                val p0 = camera.toScreenOffset(waypoints[0].x, waypoints[0].y)
+                val p1 = camera.toScreenOffset(waypoints[1].x, waypoints[1].y)
+                val dStart = p0 - p1
+                val dStartLen = dStart.getDistance().coerceAtLeast(1f)
+                val pStartPlus = p0 + (dStart / dStartLen) * extDistPx
+
+                drawLine(Color(0xFF10B981).copy(alpha = 0.7f), p0, pStartPlus, 4f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f))
+                drawCircle(Color(0xFF0F172A), 22f, pStartPlus)
+                drawCircle(Color.White, 19f, pStartPlus)
+                drawCircle(Color(0xFF059669), 16f, pStartPlus)
+                drawContext.canvas.nativeCanvas.drawText("+", pStartPlus.x, pStartPlus.y + 9f, plusTextPaint)
+
+                val pLast = camera.toScreenOffset(waypoints.last().x, waypoints.last().y)
+                val pPrev = camera.toScreenOffset(waypoints[waypoints.size - 2].x, waypoints[waypoints.size - 2].y)
+                val dEnd = pLast - pPrev
+                val dEndLen = dEnd.getDistance().coerceAtLeast(1f)
+                val pEndPlus = pLast + (dEnd / dEndLen) * extDistPx
+
+                drawLine(Color(0xFF10B981).copy(alpha = 0.7f), pLast, pEndPlus, 4f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f))
+                drawCircle(Color(0xFF0F172A), 22f, pEndPlus)
+                drawCircle(Color.White, 19f, pEndPlus)
+                drawCircle(Color(0xFF059669), 16f, pEndPlus)
+                drawContext.canvas.nativeCanvas.drawText("+", pEndPlus.x, pEndPlus.y + 9f, plusTextPaint)
             }
 
             // Draw Waypoint Markers
@@ -682,7 +952,7 @@ fun MapRouteEditor(
             }
         }
 
-        // Floating On-Screen Zoom Controls
+        // Floating Zoom Controls
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -756,12 +1026,12 @@ fun MapRouteEditor(
                         fontSize = 12.sp
                     )
                     Text(
-                        text = toIrishGridRef(wp.x, wp.y),
+                        text = toIrishGridRef(wp.x, wp.y, withSpaces = false),
                         color = Color.White,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp
                     )
-                    if (waypoints.size > 2) {
+                    if (waypoints.size > 1) {
                         IconButton(
                             onClick = { onDeleteWaypoint(selectedWaypointIndex) },
                             modifier = Modifier.size(26.dp)
@@ -779,12 +1049,13 @@ fun MapRouteEditor(
 fun SpreadsheetRouteEditor(
     waypoints: List<Waypoint>,
     onWaypointsChange: (List<Waypoint>) -> Unit,
+    onEditWaypointInDialog: (Int, Waypoint) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(8.dp),
+            .padding(horizontal = 6.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Surface(
@@ -795,15 +1066,14 @@ fun SpreadsheetRouteEditor(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("#", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(20.dp))
-                Text("Name", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.weight(1.0f))
-                Text("Grid Ref", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.weight(1.4f))
-                Text("Alt", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.weight(0.5f))
-                Text("Actions", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.weight(1.2f))
+                Text("Name", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.weight(1.1f))
+                Text("Grid Ref", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.weight(1.3f))
+                Text("Alt", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(42.dp))
+                Text("Actions", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(104.dp))
             }
         }
 
@@ -826,31 +1096,26 @@ fun SpreadsheetRouteEditor(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "${index + 1}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF38BDF8),
-                            modifier = Modifier.width(20.dp)
-                        )
-
                         SpreadsheetCell(
-                            value = wp.name,
-                            onValueChange = { newName ->
-                                val list = waypoints.toMutableList()
-                                list[index] = Waypoint.fromMetric(newName, wp.x, wp.y, wp.altitude)
-                                onWaypointsChange(list)
+                            initialValue = wp.name,
+                            onCommitValue = { newName ->
+                                if (newName.isNotBlank() && newName != wp.name) {
+                                    val list = waypoints.toMutableList()
+                                    list[index] = Waypoint.fromMetric(newName.trim(), wp.x, wp.y, wp.altitude)
+                                    onWaypointsChange(list)
+                                }
                             },
-                            modifier = Modifier.weight(1.0f)
+                            modifier = Modifier.weight(1.1f)
                         )
 
                         SpreadsheetCell(
-                            value = toIrishGridRef(wp.x, wp.y),
-                            onValueChange = { newRef ->
-                                val cleaned = newRef.trim().uppercase()
-                                if (cleaned.length >= 7) {
+                            initialValue = toIrishGridRef(wp.x, wp.y, withSpaces = false),
+                            onCommitValue = { newRefStr ->
+                                val cleaned = newRefStr.trim().uppercase()
+                                if (cleaned.length >= 6) {
                                     try {
                                         val loc = CoordinateUtils.parseGridRefToLocation(cleaned, wp.altitude)
-                                        if (loc.x > 0.0 && loc.y > 0.0) {
+                                        if (loc.x > 0.0 && loc.y > 0.0 && (loc.x != wp.x || loc.y != wp.y)) {
                                             val list = waypoints.toMutableList()
                                             list[index] = Waypoint.fromMetric(wp.name, loc.x, loc.y, wp.altitude)
                                             onWaypointsChange(list)
@@ -858,26 +1123,35 @@ fun SpreadsheetRouteEditor(
                                     } catch (_: Exception) {}
                                 }
                             },
-                            modifier = Modifier.weight(1.4f)
+                            modifier = Modifier.weight(1.3f)
                         )
 
                         SpreadsheetCell(
-                            value = wp.altitude.toInt().toString(),
-                            onValueChange = { newAltStr ->
+                            initialValue = wp.altitude.toInt().toString(),
+                            onCommitValue = { newAltStr ->
                                 val newAlt = newAltStr.toDoubleOrNull() ?: wp.altitude
-                                val list = waypoints.toMutableList()
-                                list[index] = Waypoint.fromMetric(wp.name, wp.x, wp.y, newAlt)
-                                onWaypointsChange(list)
+                                if (newAlt != wp.altitude) {
+                                    val list = waypoints.toMutableList()
+                                    list[index] = Waypoint.fromMetric(wp.name, wp.x, wp.y, newAlt)
+                                    onWaypointsChange(list)
+                                }
                             },
-                            modifier = Modifier.weight(0.5f),
+                            modifier = Modifier.width(42.dp),
                             keyboardType = KeyboardType.Number
                         )
 
                         Row(
-                            modifier = Modifier.weight(1.2f),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            modifier = Modifier.width(104.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            IconButton(
+                                onClick = { onEditWaypointInDialog(index, wp) },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Text("✎", color = Color(0xFFFFB300), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
                             IconButton(
                                 onClick = {
                                     if (index > 0) {
@@ -910,33 +1184,16 @@ fun SpreadsheetRouteEditor(
 
                             IconButton(
                                 onClick = {
-                                    val list = waypoints.toMutableList()
-                                    val newWp = Waypoint.fromMetric(
-                                        name = "W${waypoints.size + 1}",
-                                        x = wp.x + 50.0,
-                                        y = wp.y + 50.0,
-                                        altitude = wp.altitude
-                                    )
-                                    list.add(index + 1, newWp)
-                                    onWaypointsChange(list)
-                                },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Text("+", color = Color(0xFF4CAF50), fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    if (waypoints.size > 2) {
+                                    if (waypoints.size > 1) {
                                         val list = waypoints.toMutableList()
                                         list.removeAt(index)
                                         onWaypointsChange(list)
                                     }
                                 },
-                                enabled = waypoints.size > 2,
+                                enabled = waypoints.size > 1,
                                 modifier = Modifier.size(24.dp)
                             ) {
-                                Text("🗑", color = if (waypoints.size > 2) Color(0xFFFF5252) else Color.Gray, fontSize = 9.sp)
+                                Text("🗑", color = if (waypoints.size > 1) Color(0xFFFF5252) else Color.Gray, fontSize = 11.sp)
                             }
                         }
                     }

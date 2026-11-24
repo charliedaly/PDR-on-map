@@ -234,6 +234,11 @@ class TrackPlaybackEngine {
     private suspend fun processEvent(event: TrackPlaybackEvent, notifyUi: Boolean = true) {
         when (event) {
             is TrackPlaybackEvent.GpsPointEvent -> {
+                // Feed altitude to EKF engine to enable slope scaling and ascent tracking during replay
+                if (event.altitudeMeters > 0.0) {
+                    ekfEngine.onAltitudeUpdate(event.altitudeMeters, event.timestampMs)
+                }
+
                 val liveEkfState = ekfEngine.onGpsFix(
                     lat = event.latitude,
                     lon = event.longitude,
@@ -246,9 +251,11 @@ class TrackPlaybackEngine {
                     HikeRepository.updateEkfState(liveEkfState)
                 }
 
+                val altitudeToStamp = if (event.altitudeMeters > 0.0) event.altitudeMeters else liveEkfState.altitudeMeters
+
                 val gpsBreadcrumb = Breadcrumb(
                     id = breadcrumbIdSeq++,
-                    location = Location(liveEkfState.position.value.x, liveEkfState.position.value.y),
+                    location = Location(liveEkfState.position.value.x, liveEkfState.position.value.y, altitudeToStamp),
                     timestampMs = event.timestampMs,
                     isGpsFix = event.isGpsFix,
                     ekfState = liveEkfState
@@ -273,7 +280,11 @@ class TrackPlaybackEngine {
 
                     val pdrBreadcrumb = Breadcrumb(
                         id = breadcrumbIdSeq++,
-                        location = Location(liveEkfState.position.value.x, liveEkfState.position.value.y),
+                        location = Location(
+                            liveEkfState.position.value.x,
+                            liveEkfState.position.value.y,
+                            liveEkfState.altitudeMeters
+                        ),
                         timestampMs = event.timestampMs,
                         isGpsFix = false,
                         ekfState = liveEkfState

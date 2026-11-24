@@ -831,6 +831,7 @@ class VehicleSpeedDetectionTest {
 
 package com.example.irishhike.telemetry
 
+import com.example.irishhike.playback.PlaybackProgress
 import com.example.irishhike.playback.TrackPlaybackEngine
 import com.example.irishhike.playback.TrackPlaybackEvent
 import com.example.irishhike.repository.HikeRepository
@@ -932,353 +933,94 @@ class TelemetryPlaybackEngineTest {
     }
 }
 
-
 // --- FILE: app/src/test/java/com/example/irishhike/ekf/PdrEkfEngineTest.kt ---
 
 package com.example.irishhike.ekf
 
 import com.example.irishhike.data.EkfState
-import com.example.irishhike.data.Estimate
-import com.example.irishhike.data.Vector2D
-import com.example.irishhike.util.CoordinateUtils
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.exp
-import kotlin.math.hypot
-import kotlin.math.sin
-import kotlin.math.sqrt
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
-data class EkfConfig(
-    val qDiag: DoubleArray = doubleArrayOf(0.01, 0.01, 0.01, 0.01, 0.0001, 0.002),
-    val initialPosVariance: Double = 100.0,
-    val initialVelVariance: Double = 0.1,
-    val initialStrideVariance: Double = 0.02,
-    val initialBiasVariance: Double = 0.2,
-    val minStrideMeters: Double = 0.4,
-    val maxStrideMeters: Double = 1.3
-) {
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other !is EkfConfig) return false
-        return qDiag.contentEquals(other.qDiag) &&
-                initialPosVariance == other.initialPosVariance &&
-                initialVelVariance == other.initialVelVariance &&
-                initialStrideVariance == other.initialStrideVariance &&
-                initialBiasVariance == other.initialBiasVariance &&
-                minStrideMeters == other.minStrideMeters &&
-                maxStrideMeters == other.maxStrideMeters
-    }
+class PdrEkfEngineTest {
 
-    override fun hashCode(): Int {
-        var result = qDiag.contentHashCode()
-        result = 31 * result + initialPosVariance.hashCode()
-        result = 31 * result + initialVelVariance.hashCode()
-        result = 31 * result + initialStrideVariance.hashCode()
-        result = 31 * result + initialBiasVariance.hashCode()
-        result = 31 * result + minStrideMeters.hashCode()
-        result = 31 * result + maxStrideMeters.hashCode()
-        return result
-    }
-}
+    @Test
+    fun `testStrideLengthAdaptsCorrectlyFromAlongTrackGpsInnovation`() {
+        val ekf = PdrEkfEngine()
 
-class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
+        val initialLat = 53.349805
+        val initialLon = -6.260310
+        ekf.onGpsFix(initialLat, initialLon, 3.0f, 1000L, 1000L)
+        assertEquals(0.75, ekf.strideLength, 0.001)
 
-    companion object {
-        const val IDX_X = 0
-        const val IDX_Y = 1
-        const val IDX_VX = 2
-        const val IDX_VY = 3
-        const val IDX_STRIDE = 4
-        const val IDX_COMPASS_BIAS = 5
-        private const val MAX_ALLOWED_REJECTIONS = 2
-    }
-
-    // State vector X = [x, y, vx, vy, L, b_theta]
-    private val x = DoubleArray(6)
-
-    // Covariance matrix P (6x6)
-    private val p = Array(6) { DoubleArray(6) }
-
-    val stateX: Double get() = x[IDX_X]
-    val stateY: Double get() = x[IDX_Y]
-    val stateVx: Double get() = x[IDX_VX]
-    val stateVy: Double get() = x[IDX_VY]
-    val strideLength: Double get() = x[IDX_STRIDE]
-    val compassBias: Double get() = x[IDX_COMPASS_BIAS]
-
-    private var isInitializedWithGps = false
-    val isInitialized: Boolean get() = isInitializedWithGps
-
-    private var lastStepTimestampMs: Long = 0L
-    private var lastGpsTimestampMs: Long = 0L
-    private var currentHeadingRad: Double = 0.0
-    private var isHeadingInitialized = false
-    private var stepCount: Int = 0
-    private var gpsFixCount: Int = 0
-    private var consecutiveGpsRejections: Int = 0
-
-    init {
-        reset()
-    }
-
-    fun reset() {
-        x[IDX_X] = 0.0
-        x[IDX_Y] = 0.0
-        x[IDX_VX] = 0.0
-        x[IDX_VY] = 0.0
-        x[IDX_STRIDE] = 0.75
-        x[IDX_COMPASS_BIAS] = 0.0
-
-        for (i in 0..5) {
-            for (j in 0..5) {
-                p[i][j] = 0.0
-            }
-        }
-        p[IDX_X][IDX_X] = config.initialPosVariance
-        p[IDX_Y][IDX_Y] = config.initialPosVariance
-        p[IDX_VX][IDX_VX] = config.initialVelVariance
-        p[IDX_VY][IDX_VY] = config.initialVelVariance
-        p[IDX_STRIDE][IDX_STRIDE] = config.initialStrideVariance
-        p[IDX_COMPASS_BIAS][IDX_COMPASS_BIAS] = config.initialBiasVariance
-
-        isInitializedWithGps = false
-        lastStepTimestampMs = 0L
-        lastGpsTimestampMs = 0L
-        currentHeadingRad = 0.0
-        isHeadingInitialized = false
-        stepCount = 0
-        gpsFixCount = 0
-        consecutiveGpsRejections = 0
-    }
-
-    @Synchronized
-    fun setHeadingRad(headingRad: Double) {
-        if (headingRad.isNaN() || headingRad.isInfinite()) return
-        val normalized = normalizeAngleRad(headingRad)
-        if (!isHeadingInitialized) {
-            isHeadingInitialized = true
-            currentHeadingRad = normalized
-        } else {
-            val diff = normalizeAngleRad(normalized - currentHeadingRad)
-            // Circular exponential moving average: smooths arm bobbing without lagging real turns
-            currentHeadingRad = normalizeAngleRad(currentHeadingRad + 0.20 * diff)
-        }
-    }
-
-    @Synchronized
-    fun predict(dtSec: Double = 1.0): EkfState {
-        if (!isInitializedWithGps) {
-            return getEkfState()
+        var t = 1000L
+        repeat(12) {
+            t += 600L
+            ekf.onStepDetected(0.0, t)
         }
 
-        val clampedDt = dtSec.coerceIn(0.01, 2.0)
-        val now = System.currentTimeMillis()
-        val timeSinceLastStepSec = if (lastStepTimestampMs > 0L) {
-            (now - lastStepTimestampMs) / 1000.0
-        } else {
-            2.0
-        }
+        val startY = ekf.stateY - 9.0
+        val actualGpsY = startY + 7.5
+        val latOffset = (actualGpsY - startY) / 111139.0
+        ekf.onGpsFix(initialLat + latOffset, initialLon, 3.0f, 1000L, t + 100L)
 
-        // Velocity decay if stationary
-        if (timeSinceLastStepSec > 1.2) {
-            val decay = exp(-3.0 * clampedDt)
-            x[IDX_VX] *= decay
-            x[IDX_VY] *= decay
-        }
-
-        // Covariance propagation: P = P + Q * dt
-        p[IDX_X][IDX_X] += config.qDiag[IDX_X] * clampedDt
-        p[IDX_Y][IDX_Y] += config.qDiag[IDX_Y] * clampedDt
-        p[IDX_VX][IDX_VX] += config.qDiag[IDX_VX] * clampedDt
-        p[IDX_VY][IDX_VY] += config.qDiag[IDX_VY] * clampedDt
-
-        sanitizeCovariance()
-        return getEkfState()
+        assertTrue("Stride length should decrease towards true 0.62m (was ${ekf.strideLength}m)", ekf.strideLength < 0.75)
+        assertTrue("Stride length must stay above minimum limit", ekf.strideLength >= 0.45)
     }
 
-    /**
-     * Standard PDR Step Propagation.
-     * Advances position strictly along the true smoothed sensor heading.
-     * Guaranteed straight trajectory when walking straight.
-     */
-    @Synchronized
-    fun onStepDetected(headingRawRad: Double, timestampMs: Long) {
-        if (!isInitializedWithGps) return
-        if (headingRawRad.isNaN() || headingRawRad.isInfinite()) return
+    @Test
+    fun `testCompassBiasAdaptsFromCrossTrackGpsDisplacement`() {
+        val ekf = PdrEkfEngine()
 
-        stepCount++
-        setHeadingRad(headingRawRad)
+        val initialLat = 53.349805
+        val initialLon = -6.260310
+        ekf.onGpsFix(initialLat, initialLon, 3.0f, 1000L, 1000L)
+        assertEquals(0.0, ekf.compassBias, 0.001)
 
-        val dtStepSec = if (lastStepTimestampMs > 0L) {
-            ((timestampMs - lastStepTimestampMs) / 1000.0).coerceIn(0.25, 2.0)
-        } else {
-            0.65
+        val tiltedHeadingRad = Math.toRadians(345.0)
+        var t = 1000L
+        repeat(14) {
+            t += 600L
+            ekf.onStepDetected(tiltedHeadingRad, t)
         }
-        lastStepTimestampMs = timestampMs
 
-        val strideL = x[IDX_STRIDE]
-        val dX = strideL * sin(currentHeadingRad)
-        val dY = strideL * cos(currentHeadingRad)
+        val actualGpsDistM = 14 * 0.75
+        val latOffset = actualGpsDistM / 111139.0
+        ekf.onGpsFix(initialLat + latOffset, initialLon, 3.0f, 1000L, t + 100L)
 
-        // Advance position dead-reckoning
-        x[IDX_X] += dX
-        x[IDX_Y] += dY
-
-        // Instantaneous pedestrian velocity
-        x[IDX_VX] = dX / dtStepSec
-        x[IDX_VY] = dY / dtStepSec
-
-        // Covariance growth per step
-        p[IDX_X][IDX_X] += 0.04
-        p[IDX_Y][IDX_Y] += 0.04
-
-        sanitizeCovariance()
+        assertTrue("Compass bias should adjust to compensate tilt (was ${Math.toDegrees(ekf.compassBias)}°)", Math.toDegrees(ekf.compassBias) < 0.0)
     }
 
-    /**
-     * Standard Linear Kalman Measurement Update for GPS position.
-     * Uses textbook innovation weighting based on real GPS accuracy variance.
-     * High accuracy pulls smoothly; canopy multipath noise is rejected by high R.
-     */
-    @Synchronized
-    fun onGpsFix(
-        lat: Double,
-        lon: Double,
-        accuracyMeters: Float,
-        activeIntervalMs: Long = 1000L,
-        timestampMs: Long = System.currentTimeMillis()
-    ): EkfState {
-        gpsFixCount++
-        lastGpsTimestampMs = timestampMs
+    @Test
+    fun `testPredictAcceptsBothSingleAndDoubleArguments`() {
+        val ekf = PdrEkfEngine()
+        ekf.onGpsFix(53.349805, -6.260310, 3.0f, 1000L, 1000L)
 
-        val gpsLocation = CoordinateUtils.latLonToMetric(lat, lon)
+        // Verifies both 1-arg and 2-arg predict calls link without NoSuchMethodError
+        val state1 = ekf.predict(1.0)
+        val state2 = ekf.predict(1.0, 2000L)
 
-        // First fix initialization
-        if (!isInitializedWithGps) {
-            x[IDX_X] = gpsLocation.x
-            x[IDX_Y] = gpsLocation.y
-            x[IDX_VX] = 0.0
-            x[IDX_VY] = 0.0
-            val initialVar = (accuracyMeters * accuracyMeters).toDouble().coerceIn(4.0, 64.0)
-            p[IDX_X][IDX_X] = initialVar
-            p[IDX_Y][IDX_Y] = initialVar
-            isInitializedWithGps = true
-            sanitizeCovariance()
-            return getEkfState(activeIntervalMs)
-        }
-
-        val deltaX = gpsLocation.x - x[IDX_X]
-        val deltaY = gpsLocation.y - x[IDX_Y]
-        val distanceToGps = hypot(deltaX, deltaY)
-
-        // Gate: reject severe outliers (> 30m away when accuracy is poor)
-        val maxAllowableDistance = 25.0 + (accuracyMeters * 1.5)
-        if (distanceToGps > maxAllowableDistance && accuracyMeters > 10.0f) {
-            consecutiveGpsRejections++
-            return getEkfState(activeIntervalMs)
-        }
-
-        // Watchdog: If accurate GPS (<= 8m) disagrees by > 20m, re-anchor cleanly after 2 consecutive fixes
-        if (accuracyMeters <= 8.0f && distanceToGps > 20.0) {
-            consecutiveGpsRejections++
-            if (consecutiveGpsRejections >= MAX_ALLOWED_REJECTIONS) {
-                x[IDX_X] = gpsLocation.x
-                x[IDX_Y] = gpsLocation.y
-                x[IDX_VX] = 0.0
-                x[IDX_VY] = 0.0
-                val reanchorVar = (accuracyMeters * accuracyMeters).toDouble().coerceIn(4.0, 36.0)
-                p[IDX_X][IDX_X] = reanchorVar
-                p[IDX_Y][IDX_Y] = reanchorVar
-                consecutiveGpsRejections = 0
-                sanitizeCovariance()
-                return getEkfState(activeIntervalMs)
-            }
-            return getEkfState(activeIntervalMs)
-        }
-
-        consecutiveGpsRejections = 0
-
-        // Standard Kalman Innovation Update
-        val rVar = (accuracyMeters * accuracyMeters).toDouble().coerceAtLeast(4.0)
-
-        val sX = p[IDX_X][IDX_X] + rVar
-        val kX = (p[IDX_X][IDX_X] / sX).coerceIn(0.0, 0.90)
-        x[IDX_X] += kX * deltaX
-        p[IDX_X][IDX_X] = (1.0 - kX) * p[IDX_X][IDX_X]
-
-        val sY = p[IDX_Y][IDX_Y] + rVar
-        val kY = (p[IDX_Y][IDX_Y] / sY).coerceIn(0.0, 0.90)
-        x[IDX_Y] += kY * deltaY
-        p[IDX_Y][IDX_Y] = (1.0 - kY) * p[IDX_Y][IDX_Y]
-
-        sanitizeCovariance()
-        return getEkfState(activeIntervalMs)
+        assertTrue(state1.isInitializedWithGps)
+        assertTrue(state2.isInitializedWithGps)
     }
 
-    private fun sanitizeCovariance() {
-        for (i in 0..5) {
-            for (j in 0..5) {
-                var sym = 0.5 * (p[i][j] + p[j][i])
-                if (sym.isNaN() || sym.isInfinite()) {
-                    sym = if (i == j) 1.0 else 0.0
-                }
-                if (i == j) {
-                    val minVar = when (i) {
-                        IDX_X, IDX_Y -> 1.0
-                        IDX_VX, IDX_VY -> 0.01
-                        IDX_STRIDE -> 0.001
-                        IDX_COMPASS_BIAS -> 0.005
-                        else -> 0.01
-                    }
-                    val maxVar = when (i) {
-                        IDX_X, IDX_Y -> 150.0
-                        IDX_VX, IDX_VY -> 10.0
-                        IDX_STRIDE -> 0.5
-                        IDX_COMPASS_BIAS -> 1.0
-                        else -> 100.0
-                    }
-                    p[i][j] = sym.coerceIn(minVar, maxVar)
-                } else {
-                    p[i][j] = sym.coerceIn(-50.0, 50.0)
-                }
-            }
-        }
-    }
+    @Test
+    fun `testStationaryPausesDoNotCorruptStrideOrBias`() {
+        val ekf = PdrEkfEngine()
+        ekf.onGpsFix(53.349805, -6.260310, 3.0f, 1000L, 1000L)
 
-    fun getEkfState(activeIntervalMs: Long = 1000L): EkfState {
-        val posXVar = p[IDX_X][IDX_X].coerceAtLeast(1e-4)
-        val posYVar = p[IDX_Y][IDX_Y].coerceAtLeast(1e-4)
-        val posVarCombined = sqrt(posXVar * posXVar + posYVar * posYVar)
+        val initialStride = ekf.strideLength
+        val initialBias = ekf.compassBias
 
-        val velXVar = p[IDX_VX][IDX_VX].coerceAtLeast(1e-4)
-        val velYVar = p[IDX_VY][IDX_VY].coerceAtLeast(1e-4)
-        val velVarCombined = sqrt(velXVar * velXVar + velYVar * velYVar)
-
-        val speed = hypot(x[IDX_VX], x[IDX_VY])
-        val bearingVar = when {
-            speed < 0.3 -> 0.05
-            speed < 0.8 -> 0.02
-            else -> 0.008
+        var t = 1000L
+        repeat(10) {
+            t += 3000L
+            val jitterLat = 53.349805 + ((it % 2) * 0.00002)
+            ekf.onGpsFix(jitterLat, -6.260310, 4.0f, 3000L, t)
         }
 
-        return EkfState(
-            timestampMs = System.currentTimeMillis(),
-            position = Estimate(Vector2D(x[IDX_X], x[IDX_Y]), posVarCombined),
-            velocity = Estimate(Vector2D(x[IDX_VX], x[IDX_VY]), velVarCombined),
-            bearingRad = Estimate(currentHeadingRad, bearingVar),
-            compassBiasRad = Estimate(0.0, p[IDX_COMPASS_BIAS][IDX_COMPASS_BIAS]),
-            strideLengthMeters = Estimate(x[IDX_STRIDE], p[IDX_STRIDE][IDX_STRIDE]),
-            stepCount = stepCount,
-            gpsFixCount = gpsFixCount,
-            activeGpsIntervalMs = activeIntervalMs,
-            isInitializedWithGps = isInitializedWithGps
-        )
-    }
-
-    private fun normalizeAngleRad(angleRad: Double): Double {
-        return atan2(sin(angleRad), cos(angleRad))
+        assertEquals("Stride length must not be corrupted during pauses", initialStride, ekf.strideLength, 0.0001)
+        assertEquals("Compass bias must not be corrupted during pauses", initialBias, ekf.compassBias, 0.0001)
     }
 }
 
@@ -2730,10 +2472,8 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
     var isActive: Boolean = true
         private set
 
-    // Maps waypoint coordinate string "${x}_${y}" -> arrival timestamp in ms
     val waypointArrivalTimes: MutableMap<String, Long> = mutableMapOf()
 
-    // Tracking closest approach to current leg target (for bypassed waypoints)
     private var closestDistanceToTarget: Double = Double.MAX_VALUE
     private var closestTargetTimestampMs: Long = 0L
 
@@ -2754,7 +2494,6 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
 
     private var lastOffCourseTimeMs: Long = 0L
     private var lastOffCourseOffset: Double = 0.0
-    private var consecutiveOffCourseTicks: Int = 0
 
     fun stop() {
         isActive = false
@@ -2813,7 +2552,6 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
         val arriveRadius = if (leg.target.arrive != 10.0) leg.target.arrive else config.arriveThresholdMeters
         val approachRadius = if (leg.target.approach != 40.0) leg.target.approach else config.approachThresholdMeters
 
-        // Continuously update closest approach to current target
         val currentTargetDist = location.distanceTo(leg.target)
         if (currentTargetDist < closestDistanceToTarget) {
             closestDistanceToTarget = currentTargetDist
@@ -2846,7 +2584,6 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
             val nextTargetDist = location.distanceTo(nextLeg.target)
 
             if (isPastTargetWaypoint(location, leg) && nextTargetDist < currentTargetDist) {
-                // Stamped with timestamp when closest to the bypassed waypoint
                 waypointArrivalTimes[wpKey(leg.target)] = if (closestTargetTimestampMs > 0L) closestTargetTimestampMs else currentTimeMs
                 return LegState.MISSED_WAYPOINT
             }
@@ -2881,7 +2618,7 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
             }
         }
 
-        // 6. OFFCOURSE CHECK
+        // 6. OFFCOURSE CHECK WITH PROPORTIONATE COOLDOWN & DRIFT ACCELERATION
         val currentSpeed = ekfState?.speedMps?.value ?: 0.0
         val posVariance = ekfState?.position?.variance ?: 0.0
 
@@ -2897,31 +2634,36 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
                         ?: requiredBearing
 
                     val bearingOffset = angleDifference(hikerBearing, requiredBearing)
-                    val minAngle = config.offCourseMinAngleDeg
+                    val baseThreshold = config.offCourseHeadingDevDeg
+                    val dynamicThreshold = baseThreshold + 2.0 * bearingStdDevDeg
 
-                    if (bearingOffset >= minAngle) {
-                        consecutiveOffCourseTicks++
-                        if (consecutiveOffCourseTicks >= 2) {
+                    if (bearingOffset > dynamicThreshold) {
+                        val isDriftingFurther = bearingOffset > (lastOffCourseOffset + 2.0)
+
+                        val coolOffMs = if (isDriftingFurther) {
+                            // Rapid reminder when drifting further astray (e.g. 2s in tests, 4s default)
+                            config.driftCoolOffSec * 1000L
+                        } else {
+                            // Proportional cooldown between base threshold and severe angle
                             val severeAngle = config.offCourseSevereAngleDeg
-                            val range = (severeAngle - minAngle).coerceAtLeast(1.0)
-                            val t = ((bearingOffset - minAngle) / range).coerceIn(0.0, 1.0)
-                            val coolOffSec = config.offCourseMaxCooldownSec - t * (config.offCourseMaxCooldownSec - config.offCourseMinCooldownSec)
-                            val coolOffMs = (coolOffSec * 1000.0).toLong()
-
-                            if (currentTimeMs - lastOffCourseTimeMs >= coolOffMs) {
-                                lastOffCourseTimeMs = currentTimeMs
-                                lastOffCourseOffset = bearingOffset
-                                return LegState.OFFCOURSE
-                            }
+                            val range = (severeAngle - baseThreshold).coerceAtLeast(1.0)
+                            val t = ((bearingOffset - baseThreshold) / range).coerceIn(0.0, 1.0)
+                            val maxCool = config.steadyCoolOffSec.toDouble()
+                            val minCool = config.driftCoolOffSec.toDouble()
+                            val coolSec = maxCool - t * (maxCool - minCool)
+                            (coolSec * 1000.0).toLong()
                         }
-                    } else if (bearingOffset <= (minAngle - 3.0)) {
-                        consecutiveOffCourseTicks = 0
+
+                        if (currentTimeMs - lastOffCourseTimeMs >= coolOffMs) {
+                            lastOffCourseTimeMs = currentTimeMs
+                            lastOffCourseOffset = bearingOffset
+                            return LegState.OFFCOURSE
+                        }
+                    } else if (bearingOffset <= baseThreshold) {
                         lastOffCourseOffset = 0.0
                     }
                 }
             }
-        } else {
-            consecutiveOffCourseTicks = 0
         }
 
         // 7. OK
@@ -3055,7 +2797,6 @@ class Hike(var route: Route?, val config: HikeConfig = HikeConfig()) {
             return null
         }
 
-        // Stamp start waypoint with time of first fix
         val startWp = currentRoute.waypoints.firstOrNull()
         if (startWp != null && !waypointArrivalTimes.containsKey(wpKey(startWp))) {
             waypointArrivalTimes[wpKey(startWp)] = timestampMs
@@ -3118,6 +2859,7 @@ sealed class TelemetryEvent : Serializable {
         override val timestampMs: Long,
         val latitude: Double,
         val longitude: Double,
+        val altitudeMeters: Double = 0.0,
         val accuracyMeters: Float,
         val activeIntervalMs: Long,
         override val recordedEkfState: EkfState? = null
@@ -3349,13 +3091,16 @@ import android.hardware.SensorManager
 import android.os.SystemClock
 import com.example.irishhike.config.PhoneMount
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 data class StepDetectorConfig(
-    val stepThresholdDelta: Double = 1.35,  // Dynamic peak threshold above gravity baseline
-    val minStepIntervalMs: Long = 320L,     // Max human step rate ~3.1 steps/sec
+    val stepThresholdDelta: Double = 1.35,
+    val minStepIntervalMs: Long = 320L,
     val maxStepIntervalMs: Long = 2000L,
     val alpha: Double = 0.18,
     val defaultMount: PhoneMount = PhoneMount.HANDHELD_OR_PACK_TOP
@@ -3369,11 +3114,13 @@ class PdrStepDetector(
 
     var mount: PhoneMount = config.defaultMount
     var onHeadingChanged: ((headingRad: Double) -> Unit)? = null
+    var onAltitudeChanged: ((altitudeMeters: Double, pressureHpa: Float) -> Unit)? = null
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val accelSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val rotationVectorSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     private val gyroSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+    private val pressureSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE)
 
     private var isListening = false
 
@@ -3388,6 +3135,11 @@ class PdrStepDetector(
 
     @Volatile
     private var currentHeadingRad: Double = 0.0
+    private var lastValidHeadingRad: Double = 0.0
+    private var lastHeadingTimestampMs: Long = 0L
+
+    // Barometer calibration baseline (sea level pressure hPa)
+    var seaLevelPressureHpa: Float = SensorManager.PRESSURE_STANDARD_ATMOSPHERE
 
     fun start() {
         if (isListening) return
@@ -3400,6 +3152,9 @@ class PdrStepDetector(
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         } ?: gyroSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+        pressureSensor?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
         }
     }
 
@@ -3425,17 +3180,14 @@ class PdrStepDetector(
 
                 when (mount) {
                     PhoneMount.HANDHELD_OR_PACK_TOP -> {
-                        // Phone top edge (+Y) points forward along trail
                         east = rotationMatrix[1].toDouble()
                         north = rotationMatrix[4].toDouble()
                     }
                     PhoneMount.SHOULDER_STRAP_SCREEN_FORWARD -> {
-                        // Phone upright on strap, screen normal (+Z) points forward
                         east = rotationMatrix[2].toDouble()
                         north = rotationMatrix[5].toDouble()
                     }
                     PhoneMount.SHOULDER_STRAP_CAMERA_FORWARD -> {
-                        // Phone upright on strap, camera normal (-Z) points forward
                         east = -rotationMatrix[2].toDouble()
                         north = -rotationMatrix[5].toDouble()
                     }
@@ -3446,7 +3198,31 @@ class PdrStepDetector(
                     if (azimuth < 0.0) {
                         azimuth += 2.0 * PI
                     }
+
+                    val dtSec = if (lastHeadingTimestampMs > 0L) {
+                        ((eventTimestampMs - lastHeadingTimestampMs) / 1000.0).coerceIn(0.01, 2.0)
+                    } else 0.1
+                    lastHeadingTimestampMs = eventTimestampMs
+
+                    if (lastValidHeadingRad > 0.0) {
+                        var diff = abs(azimuth - lastValidHeadingRad)
+                        if (diff > PI) diff = 2.0 * PI - diff
+
+                        val turnRateDegPerSec = Math.toDegrees(diff) / dtSec
+
+                        // Magnetic Anomaly Gating:
+                        // Only damp if turn rate is physically impossible for a human body (> 360°/sec)
+                        // or if the sensor is flagged UNRELIABLE
+                        if (turnRateDegPerSec > 360.0 || event.accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE) {
+                            val damping = if (event.accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE) 0.05 else 0.15
+                            val rawTurn = normalizeAngle(azimuth - lastValidHeadingRad)
+                            azimuth = normalizeAngle(lastValidHeadingRad + damping * rawTurn)
+                            if (azimuth < 0.0) azimuth += 2.0 * PI
+                        }
+                    }
+
                     currentHeadingRad = azimuth
+                    lastValidHeadingRad = azimuth
                     onHeadingChanged?.invoke(azimuth)
                 }
             }
@@ -3457,10 +3233,7 @@ class PdrStepDetector(
                 val az = event.values[2]
                 val rawMag = sqrt((ax * ax + ay * ay + az * az).toDouble())
 
-                // Slow baseline tracker (tracks true gravity 1g)
                 gravityEstimate += 0.02 * (rawMag - gravityEstimate)
-
-                // Low-pass filtered acceleration
                 accelFiltered += config.alpha * (rawMag - accelFiltered)
                 val dynamicDelta = accelFiltered - gravityEstimate
 
@@ -3476,6 +3249,12 @@ class PdrStepDetector(
                 }
             }
 
+            Sensor.TYPE_PRESSURE -> {
+                val pressureHpa = event.values[0]
+                val altitudeMeters = SensorManager.getAltitude(seaLevelPressureHpa, pressureHpa).toDouble()
+                onAltitudeChanged?.invoke(altitudeMeters, pressureHpa)
+            }
+
             Sensor.TYPE_GYROSCOPE -> {
                 if (rotationVectorSensor == null) {
                     val gz = event.values[2].toDouble()
@@ -3485,6 +3264,10 @@ class PdrStepDetector(
                 }
             }
         }
+    }
+
+    private fun normalizeAngle(angleRad: Double): Double {
+        return atan2(sin(angleRad), cos(angleRad))
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -3519,13 +3302,18 @@ data class EkfConfig(
 
 class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
 
-    // State: [x (Easting m), y (Northing m), vx (m/s), vy (m/s), stride (m), compassBias (rad)]
+    // State: [x, y, vx, vy, stride, compassBias]
     private var posX: Double = 0.0
     private var posY: Double = 0.0
     private var velX: Double = 0.0
     private var velY: Double = 0.0
     private var strideMeters: Double = config.defaultStrideMeters
     private var compassBiasRad: Double = 0.0
+
+    // Altitude & Slope tracking
+    private var altitudeMeters: Double = 0.0
+    private var lastAltitudeTimestampMs: Long = 0L
+    private var climbRateMps: Double = 0.0
 
     // Variances
     private var varPosX: Double = config.initialPosVariance
@@ -3544,12 +3332,10 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
     private var lastRawSensorHeadingRad: Double = 0.0
     private var isHeadingInitialized = false
 
-    // Previous GPS location for course over ground & velocity calculations
     private var prevGpsX: Double? = null
     private var prevGpsY: Double? = null
     private var prevGpsTimeMs: Long = 0L
 
-    // Calibration baseline anchor across multiple 1 Hz fixes (accumulates until >= 7.0m)
     private var anchorGpsX: Double = 0.0
     private var anchorGpsY: Double = 0.0
     private var hasAnchor: Boolean = false
@@ -3578,6 +3364,9 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         velY = 0.0
         strideMeters = config.defaultStrideMeters
         compassBiasRad = 0.0
+        altitudeMeters = 0.0
+        lastAltitudeTimestampMs = 0L
+        climbRateMps = 0.0
 
         varPosX = config.initialPosVariance
         varPosY = config.initialPosVariance
@@ -3602,6 +3391,18 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
     }
 
     @Synchronized
+    fun onAltitudeUpdate(newAltitudeMeters: Double, timestampMs: Long = System.currentTimeMillis()) {
+        if (lastAltitudeTimestampMs > 0L && timestampMs > lastAltitudeTimestampMs) {
+            val dtSec = ((timestampMs - lastAltitudeTimestampMs) / 1000.0).coerceIn(0.5, 10.0)
+            val deltaH = newAltitudeMeters - altitudeMeters
+            val instantClimbRate = deltaH / dtSec
+            climbRateMps += 0.20 * (instantClimbRate - climbRateMps)
+        }
+        altitudeMeters = newAltitudeMeters
+        lastAltitudeTimestampMs = timestampMs
+    }
+
+    @Synchronized
     fun setHeadingRad(headingRad: Double) {
         if (headingRad.isNaN() || headingRad.isInfinite()) return
         val normalized = normalizeAngleRad(headingRad)
@@ -3610,17 +3411,16 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             currentHeadingRad = normalized
         } else {
             val diff = normalizeAngleRad(normalized - currentHeadingRad)
-            // Circular exponential moving average: smooths chest bobbing without lagging real turns
             currentHeadingRad = normalizeAngleRad(currentHeadingRad + 0.25 * diff)
         }
     }
 
+    @JvmOverloads
     @Synchronized
     fun predict(dtSec: Double = 1.0, currentEventTimeMs: Long = 0L): EkfState {
         if (!isInitializedWithGps) return getEkfState()
 
         val clampedDt = dtSec.coerceIn(0.01, 2.0)
-        // Use event timestamp if replaying, system time if live
         val now = if (currentEventTimeMs > 0L) currentEventTimeMs else System.currentTimeMillis()
         val timeSinceStepSec = if (lastStepTimestampMs > 0L) {
             ((now - lastStepTimestampMs) / 1000.0).coerceAtLeast(0.0)
@@ -3628,7 +3428,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             2.0
         }
 
-        // Velocity decay when stationary for > 1.5s
         if (timeSinceStepSec > 1.5) {
             val decay = exp(-3.0 * clampedDt)
             velX *= decay
@@ -3641,10 +3440,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         return getEkfState()
     }
 
-    /**
-     * PDR Step Propagation.
-     * Advances position along the bias-corrected heading using the calibrated stride length.
-     */
     @Synchronized
     fun onStepDetected(headingRawRad: Double, timestampMs: Long) {
         if (!isInitializedWithGps) return
@@ -3653,7 +3448,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         stepCount++
         lastRawSensorHeadingRad = headingRawRad
 
-        // Subtract learned compass bias so turns follow true ground motion
         val effectiveHeading = normalizeAngleRad(headingRawRad - compassBiasRad)
         setHeadingRad(effectiveHeading)
 
@@ -3664,9 +3458,14 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         }
         lastStepTimestampMs = timestampMs
 
-        // Advance position using dynamically calibrated stride length
-        val dX = strideMeters * sin(currentHeadingRad)
-        val dY = strideMeters * cos(currentHeadingRad)
+        // Slope-aware stride scaling from barometer
+        val horizontalSpeed = hypot(velX, velY).coerceAtLeast(0.5)
+        val slopeGrade = (climbRateMps / horizontalSpeed).coerceIn(-0.40, 0.50)
+        val slopeFactor = (1.0 - (slopeGrade * 0.70)).coerceIn(0.60, 1.15)
+        val effectiveStepLength = strideMeters * slopeFactor
+
+        val dX = effectiveStepLength * sin(currentHeadingRad)
+        val dY = effectiveStepLength * cos(currentHeadingRad)
 
         posX += dX
         posY += dY
@@ -3677,7 +3476,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         varPosX += 0.04
         varPosY += 0.04
 
-        // Accumulate raw step metrics for baseline calibration
         stepsInBaseline++
         rawHeadingSinSum += sin(headingRawRad)
         rawHeadingCosSum += cos(headingRawRad)
@@ -3696,11 +3494,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         compassBiasRad = normalizeAngleRad(compassBiasRad + 0.08 * diff)
     }
 
-    /**
-     * GPS Measurement Update.
-     * Fuses position innovation and calibrates stride length and compass bias
-     * over a robust >= 7.0 meter baseline across multiple GPS fixes.
-     */
     @Synchronized
     fun onGpsFix(
         lat: Double,
@@ -3714,7 +3507,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
 
         val gpsLocation = CoordinateUtils.latLonToMetric(lat, lon)
 
-        // First fix initialization
         if (!isInitializedWithGps) {
             posX = gpsLocation.x
             posY = gpsLocation.y
@@ -3739,7 +3531,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         val deltaY = gpsLocation.y - posY
         val distanceToGps = hypot(deltaX, deltaY)
 
-        // Derive GPS Course Over Ground and velocity from consecutive fixes
         val pX = prevGpsX
         val pY = prevGpsY
         if (pX != null && pY != null && prevGpsTimeMs > 0L) {
@@ -3747,23 +3538,25 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             val dtSec = ((timestampMs - prevGpsTimeMs) / 1000.0).coerceIn(0.2, 5.0)
             val gpsSpeedMps = gpsDisplacement / dtSec
 
-            if (gpsDisplacement >= 1.5 && accuracyMeters <= 10.0f && gpsSpeedMps >= 0.5) {
+            // CRITICAL: Only calibrate heading/bias from GPS if the hiker is actively walking
+            // Prevents stationary GPS jitter from corrupting compass bias
+            val isActivelyWalking = (stepCount > 0 && (timestampMs - lastStepTimestampMs <= 2500L))
+
+            if (isActivelyWalking && gpsDisplacement >= 2.0 && accuracyMeters <= 10.0f && gpsSpeedMps >= 0.5) {
                 val gpsCourseRad = atan2(gpsLocation.x - pX, gpsLocation.y - pY)
                 onGpsHeadingUpdate(gpsCourseRad)
-
-                // If step sensor is inactive (e.g. replaying a GPX track), heading follows Course Over Ground
-                if (stepCount == 0 || (timestampMs - lastStepTimestampMs > 3000L)) {
-                    setHeadingRad(gpsCourseRad)
-                    velX = gpsSpeedMps * sin(gpsCourseRad)
-                    velY = gpsSpeedMps * cos(gpsCourseRad)
-                }
+            } else if (stepCount == 0 && gpsDisplacement >= 2.5 && accuracyMeters <= 8.0f && gpsSpeedMps >= 0.6) {
+                // If replaying GPX with no steps, follow GPS Course Over Ground without corrupting bias
+                val gpsCourseRad = atan2(gpsLocation.x - pX, gpsLocation.y - pY)
+                setHeadingRad(gpsCourseRad)
+                velX = gpsSpeedMps * sin(gpsCourseRad)
+                velY = gpsSpeedMps * cos(gpsCourseRad)
             }
         }
         prevGpsX = gpsLocation.x
         prevGpsY = gpsLocation.y
         prevGpsTimeMs = timestampMs
 
-        // Watchdog: Clean re-anchor if PDR drifted severely
         if (distanceToGps > 25.0 && accuracyMeters <= 15.0f) {
             posX = gpsLocation.x
             posY = gpsLocation.y
@@ -3773,7 +3566,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             return getEkfState(activeIntervalMs)
         }
 
-        // Standard Kalman Innovation Update on Position
         val rVar = (accuracyMeters * accuracyMeters).toDouble().coerceAtLeast(4.0)
 
         val sX = varPosX + rVar
@@ -3789,27 +3581,20 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
         varPosX = varPosX.coerceIn(1.0, 100.0)
         varPosY = varPosY.coerceIn(1.0, 100.0)
 
-        // -------------------------------------------------------------
-        // DYNAMIC STRIDE LENGTH & COMPASS BIAS CALIBRATION
-        // Evaluated across a robust >= 7.0 meter GPS baseline
-        // -------------------------------------------------------------
         if (!hasAnchor) {
             resetBaseline(gpsLocation.x, gpsLocation.y)
         } else if (accuracyMeters <= 12.0f) {
             val baselineGpsDist = hypot(gpsLocation.x - anchorGpsX, gpsLocation.y - anchorGpsY)
 
-            // Once the hiker has traversed >= 7.0 meters and taken >= 6 steps
             if (baselineGpsDist >= 7.0 && stepsInBaseline >= 6) {
                 val meanSin = rawHeadingSinSum / stepsInBaseline
                 val meanCos = rawHeadingCosSum / stepsInBaseline
-                val pathStraightness = hypot(meanSin, meanCos) // 1.0 = straight line
+                val pathStraightness = hypot(meanSin, meanCos)
 
-                // Only calibrate if the path was relatively straight (reject sharp turns)
                 if (pathStraightness >= 0.82) {
                     val trueGpsBearing = atan2(gpsLocation.x - anchorGpsX, gpsLocation.y - anchorGpsY)
                     val avgRawHeading = atan2(meanSin, meanCos)
 
-                    // 1. Calibrate Stride Length: True GPS Distance / Actual Steps Taken
                     val measuredStride = baselineGpsDist / stepsInBaseline
                     val clampedStride = measuredStride.coerceIn(config.minStrideMeters, config.maxStrideMeters)
                     val strideWeight = (0.20 * (1.0 - (accuracyMeters / 15.0))).coerceIn(0.05, 0.20)
@@ -3817,7 +3602,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
                     strideMeters = strideMeters.coerceIn(config.minStrideMeters, config.maxStrideMeters)
                     varStride = (varStride * 0.95 + 0.001).coerceIn(0.001, 0.05)
 
-                    // 2. Calibrate Compass Mount Bias: Raw Sensor Vector vs. True Ground Track
                     val observedBias = normalizeAngleRad(avgRawHeading - trueGpsBearing)
                     val biasError = normalizeAngleRad(observedBias - compassBiasRad)
                     val biasWeight = (0.15 * (1.0 - (accuracyMeters / 15.0))).coerceIn(0.03, 0.15)
@@ -3825,7 +3609,6 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
                     varBias = (varBias * 0.95 + 0.002).coerceIn(0.002, 0.10)
                 }
 
-                // Advance the anchor forward for the next 7-meter baseline
                 resetBaseline(gpsLocation.x, gpsLocation.y)
             }
         }
@@ -3859,6 +3642,7 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             bearingRad = Estimate(currentHeadingRad, bearingVar),
             compassBiasRad = Estimate(compassBiasRad, varBias),
             strideLengthMeters = Estimate(strideMeters, varStride),
+            altitudeMeters = altitudeMeters,
             stepCount = stepCount,
             gpsFixCount = gpsFixCount,
             activeGpsIntervalMs = activeIntervalMs,
@@ -6345,7 +6129,6 @@ class TrackPlaybackEngine {
                         }
                         lastEventTimeMs = event.timestampMs
 
-                        // Paces Compose redraws to a smooth ~33 fps (30ms)
                         val now = System.currentTimeMillis()
                         val isLastEvent = (currentIndex == eventList.size - 1)
                         val shouldNotifyUi = isLastEvent || (now - lastUiNotifyTimeMs >= 30L)
@@ -6404,69 +6187,69 @@ class TrackPlaybackEngine {
         _progress.value = PlaybackProgress(0, _events.value.size, 0L)
     }
 
-    suspend fun stepForward() = playbackMutex.withLock {
-        val eventList = _events.value
-        if (eventList.isEmpty()) return@withLock
+    suspend fun stepForward() {
+        playbackMutex.withLock {
+            val eventList = _events.value
+            if (eventList.isEmpty()) return@withLock
 
-        if (_isPlaying.value && !_isPaused.value) {
+            if (_isPlaying.value && !_isPaused.value) {
+                _isPaused.value = true
+            }
+
+            if (currentIndex >= eventList.size) return@withLock
+
+            if (!_isPlaying.value && !_isPaused.value || HikeRepository.activeHike == null) {
+                ekfEngine.reset()
+                HikeRepository.startHike(HikeRepository.activeRoute.value)
+                breadcrumbIdSeq = 1L
+                currentIndex = 0
+            }
             _isPaused.value = true
+
+            val event = eventList[currentIndex]
+            processEvent(event, notifyUi = true)
+            currentIndex++
+
+            _progress.value = PlaybackProgress(
+                currentIndex = currentIndex,
+                totalEvents = eventList.size,
+                currentTimestampMs = event.timestampMs
+            )
         }
+    }
 
-        if (currentIndex >= eventList.size) return@withLock
+    suspend fun stepBack() {
+        playbackMutex.withLock {
+            val eventList = _events.value
+            if (eventList.isEmpty()) return@withLock
 
-        if (!_isPlaying.value && !_isPaused.value || HikeRepository.activeHike == null) {
+            if (_isPlaying.value && !_isPaused.value) {
+                _isPaused.value = true
+            }
+
+            if (currentIndex <= 0) return@withLock
+
+            val targetIndex = currentIndex - 1
+            _isPaused.value = true
+
             ekfEngine.reset()
             HikeRepository.startHike(HikeRepository.activeRoute.value)
             breadcrumbIdSeq = 1L
             currentIndex = 0
+
+            for (k in 0 until targetIndex) {
+                processEvent(eventList[k], notifyUi = (k == targetIndex - 1))
+                currentIndex++
+            }
+
+            _progress.value = PlaybackProgress(
+                currentIndex = targetIndex,
+                totalEvents = eventList.size,
+                currentTimestampMs = if (targetIndex > 0) eventList[targetIndex - 1].timestampMs else 0L
+            )
         }
-        _isPaused.value = true
-
-        val event = eventList[currentIndex]
-        processEvent(event, notifyUi = true)
-        currentIndex++
-
-        _progress.value = PlaybackProgress(
-            currentIndex = currentIndex,
-            totalEvents = eventList.size,
-            currentTimestampMs = event.timestampMs
-        )
     }
 
-    suspend fun stepBack() = playbackMutex.withLock {
-        val eventList = _events.value
-        if (eventList.isEmpty()) return@withLock
-
-        if (_isPlaying.value && !_isPaused.value) {
-            _isPaused.value = true
-        }
-
-        if (currentIndex <= 0) return@withLock
-
-        val targetIndex = currentIndex - 1
-        _isPaused.value = true
-
-        ekfEngine.reset()
-        HikeRepository.startHike(HikeRepository.activeRoute.value)
-        breadcrumbIdSeq = 1L
-        currentIndex = 0
-
-        for (k in 0 until targetIndex) {
-            processEvent(eventList[k], notifyUi = (k == targetIndex - 1))
-            currentIndex++
-        }
-
-        _progress.value = PlaybackProgress(
-            currentIndex = targetIndex,
-            totalEvents = eventList.size,
-            currentTimestampMs = if (targetIndex > 0) eventList[targetIndex - 1].timestampMs else 0L
-        )
-    }
-
-    /**
-     * Authentically simulates the EKF algorithm live from raw sensor events,
-     * ensuring dynamic calibration of stride length, compass bias, and heading.
-     */
     private suspend fun processEvent(event: TrackPlaybackEvent, notifyUi: Boolean = true) {
         when (event) {
             is TrackPlaybackEvent.GpsPointEvent -> {
@@ -6501,7 +6284,6 @@ class TrackPlaybackEngine {
 
             is TrackPlaybackEvent.TimeTickEvent -> {
                 if (ekfEngine.isInitialized) {
-                    // Pass event.timestampMs to prevent false velocity decay
                     val liveEkfState = ekfEngine.predict(event.dtSec, event.timestampMs)
 
                     if (notifyUi) {
@@ -6526,6 +6308,29 @@ class TrackPlaybackEngine {
     }
 }
 
+// --- FILE: app/src/main/java/com/example/irishhike/config/NavigationPreset.kt ---
+
+package com.example.irishhike.config
+
+enum class NavigationPreset(val displayName: String, val description: String) {
+    OPEN_MOUNTAIN(
+        displayName = "Open Mountain / Moorland",
+        description = "Standard hiking on open hills. 20° deviation (25s cooldown), 90° severe (4s), 0.6 m/s gate."
+    ),
+    SCRAMBLE_BOG(
+        displayName = "Steep Scramble / Bog",
+        description = "Rough or slow terrain. 30° corridor, 35s cooldown, 0.3 m/s gate to avoid false prompts while picking footholds."
+    ),
+    CANOPY_VALLEY(
+        displayName = "Forest Canopy / Valley",
+        description = "Degraded satellite conditions. 25° corridor, 30s cooldown, 15m arrival radius to absorb GPS wander."
+    ),
+    CUSTOM(
+        displayName = "Custom",
+        description = "Customized thresholds."
+    )
+}
+
 // --- FILE: app/src/main/java/com/example/irishhike/config/AppConfig.kt ---
 
 package com.example.irishhike.config
@@ -6546,10 +6351,10 @@ data class BreadcrumbConfig(
     val showBreadcrumbs: Boolean = true,
     val dotDiameterPx: Float = 3.0f,
     val colorMode: BreadcrumbColorMode = BreadcrumbColorMode.GPS_PDR,
-    val speedStartColor: Long = 0xFF00FF00, // Green
-    val speedEndColor: Long = 0xFFFF0000,   // Red
-    val strideStartColor: Long = 0xFF00E5FF, // Cyan
-    val strideEndColor: Long = 0xFFFFD700,   // Gold
+    val speedStartColor: Long = 0xFF00FF00,
+    val speedEndColor: Long = 0xFFFF0000,
+    val strideStartColor: Long = 0xFF00E5FF,
+    val strideEndColor: Long = 0xFFFFD700,
     val fadeWithAge: Boolean = false,
     val showAccuracyCircles: Boolean = true,
     val showStationaryStops: Boolean = true
@@ -6560,17 +6365,51 @@ data class HikeConfig(
     val showAudioMessages: Boolean = false,
     val arriveThresholdMeters: Double = 10.0,
     val approachThresholdMeters: Double = 40.0,
-    val offCourseMinSpeedMps: Double = 0.6,
-    val offCourseMinAngleDeg: Double = 20.0,
-    val offCourseMaxCooldownSec: Long = 25L,
-    val offCourseSevereAngleDeg: Double = 90.0,
-    val offCourseMinCooldownSec: Long = 4L,
-    val offCourseHeadingDevDeg: Double = 20.0,
+    val offCourseMinSpeedMps: Double = 0.4,
+    val offCourseHeadingDevDeg: Double = 10.0,
     val driftCoolOffSec: Long = 4L,
     val steadyCoolOffSec: Long = 25L,
+    val offCourseSevereAngleDeg: Double = 90.0,
+    val selectedPreset: NavigationPreset = NavigationPreset.OPEN_MOUNTAIN,
+    // Aliases
+    val offCourseMinAngleDeg: Double = offCourseHeadingDevDeg,
+    val offCourseMaxCooldownSec: Long = steadyCoolOffSec,
+    val offCourseMinCooldownSec: Long = driftCoolOffSec,
     val speechRate: Float = 1.0f,
     val phoneMount: PhoneMount = PhoneMount.HANDHELD_OR_PACK_TOP
-)
+) {
+    fun applyPreset(preset: NavigationPreset): HikeConfig {
+        return when (preset) {
+            NavigationPreset.OPEN_MOUNTAIN -> this.copy(
+                selectedPreset = NavigationPreset.OPEN_MOUNTAIN,
+                offCourseHeadingDevDeg = 20.0,
+                driftCoolOffSec = 4L,
+                steadyCoolOffSec = 25L,
+                offCourseMinSpeedMps = 0.6,
+                arriveThresholdMeters = 10.0
+            )
+            NavigationPreset.SCRAMBLE_BOG -> this.copy(
+                selectedPreset = NavigationPreset.SCRAMBLE_BOG,
+                offCourseHeadingDevDeg = 30.0,
+                driftCoolOffSec = 6L,
+                steadyCoolOffSec = 35L,
+                offCourseMinSpeedMps = 0.3,
+                arriveThresholdMeters = 12.0
+            )
+            NavigationPreset.CANOPY_VALLEY -> this.copy(
+                selectedPreset = NavigationPreset.CANOPY_VALLEY,
+                offCourseHeadingDevDeg = 25.0,
+                driftCoolOffSec = 5L,
+                steadyCoolOffSec = 30L,
+                offCourseMinSpeedMps = 0.5,
+                arriveThresholdMeters = 15.0
+            )
+            NavigationPreset.CUSTOM -> this.copy(
+                selectedPreset = NavigationPreset.CUSTOM
+            )
+        }
+    }
+}
 
 data class MapConfig(
     val isLegView: Boolean = false,
@@ -6578,7 +6417,7 @@ data class MapConfig(
     val show100mGrid: Boolean = false,
     val showWaypointNames: Boolean = true,
     val showWaypointHeights: Boolean = true,
-    val showWaypointTimes: Boolean = true, // Shows arrival time (HH:mm) for reached/passed waypoints
+    val showWaypointTimes: Boolean = true,
     val gpsPollingIntervalMs: Long = 1000L,
     val showTelemetryViewport: Boolean = true,
     val showOsmBackground: Boolean = false
@@ -6672,6 +6511,7 @@ class AppPreferences(context: Context) {
             .putLong("offcourse_max_cooldown", config.offCourseMaxCooldownSec)
             .putFloat("offcourse_severe_angle", config.offCourseSevereAngleDeg.toFloat())
             .putLong("offcourse_min_cooldown", config.offCourseMinCooldownSec)
+            .putString("selected_preset", config.selectedPreset.name)
             .putFloat("speech_rate", config.speechRate)
             .putString("phone_mount", config.phoneMount.name)
             .apply()
@@ -6690,6 +6530,12 @@ class AppPreferences(context: Context) {
         val maxCooldown = prefs.getLong("offcourse_max_cooldown", 25L)
         val severeAngle = prefs.getFloat("offcourse_severe_angle", 90.0f).toDouble()
         val minCooldown = prefs.getLong("offcourse_min_cooldown", 4L)
+        val presetName = prefs.getString("selected_preset", NavigationPreset.OPEN_MOUNTAIN.name) ?: NavigationPreset.OPEN_MOUNTAIN.name
+        val selectedPreset = try {
+            NavigationPreset.valueOf(presetName)
+        } catch (_: Exception) {
+            NavigationPreset.OPEN_MOUNTAIN
+        }
 
         return HikeConfig(
             audioEnabled = prefs.getBoolean("audio_enabled", true),
@@ -6701,6 +6547,7 @@ class AppPreferences(context: Context) {
             offCourseMaxCooldownSec = maxCooldown,
             offCourseSevereAngleDeg = severeAngle,
             offCourseMinCooldownSec = minCooldown,
+            selectedPreset = selectedPreset,
             offCourseHeadingDevDeg = minAngle,
             driftCoolOffSec = minCooldown,
             steadyCoolOffSec = maxCooldown,
@@ -6748,6 +6595,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.SensorManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -6784,6 +6632,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.pow
 
 class PdrTrackingService : Service() {
 
@@ -6827,7 +6676,11 @@ class PdrTrackingService : Service() {
             }
         }
 
-        // Connect the chest-mount orientation from settings
+        // Connect Barometer altitude updates
+        stepDetector.onAltitudeChanged = { altitudeMeters, _ ->
+            ekfEngine.onAltitudeUpdate(altitudeMeters)
+        }
+
         stepDetector.mount = HikeRepository.hikeConfig.value.phoneMount
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -7063,7 +6916,6 @@ class PdrTrackingService : Service() {
 
         gpsHandlerThread = HandlerThread("GpsLocationThread").apply { start() }
 
-        // Ensure mount is loaded before starting sensor listener
         stepDetector.mount = HikeRepository.hikeConfig.value.phoneMount
         stepDetector.start()
 
@@ -7153,9 +7005,18 @@ class PdrTrackingService : Service() {
             return
         }
 
-        // Calibrate chest compass bias against GPS trajectory when walking forward
         if (location.hasSpeed() && location.speed > 0.8f && location.hasBearing()) {
             ekfEngine.onGpsHeadingUpdate(Math.toRadians(location.bearing.toDouble()))
+        }
+
+        // Calibrate barometric baseline with accurate 3D GPS fixes (accuracy <= 6m)
+        if (location.hasAltitude() && location.accuracy <= 6.0f) {
+            val gpsAlt = location.altitude.toFloat()
+            // Invert hypsometric formula to calibrate sea-level pressure baseline
+            val p0 = SensorManager.PRESSURE_STANDARD_ATMOSPHERE * (1.0f - (gpsAlt / 44330.0f)).pow(-5.255f)
+            if (p0 in 940f..1060f) {
+                stepDetector.seaLevelPressureHpa = p0
+            }
         }
 
         val ekfState = ekfEngine.onGpsFix(
@@ -7181,7 +7042,7 @@ class PdrTrackingService : Service() {
         serviceScope.launch {
             val gpsBreadcrumb = Breadcrumb(
                 id = breadcrumbIdSeq++,
-                location = Location(ekfState.position.value.x, ekfState.position.value.y),
+                location = Location(ekfState.position.value.x, ekfState.position.value.y, ekfState.altitudeMeters),
                 timestampMs = ekfState.timestampMs,
                 isGpsFix = true,
                 ekfState = ekfState
@@ -7221,7 +7082,7 @@ class PdrTrackingService : Service() {
 
                     val breadcrumb = Breadcrumb(
                         id = breadcrumbIdSeq++,
-                        location = Location(ekfState.position.value.x, ekfState.position.value.y),
+                        location = Location(ekfState.position.value.x, ekfState.position.value.y, ekfState.altitudeMeters),
                         timestampMs = ekfState.timestampMs,
                         isGpsFix = false,
                         ekfState = ekfState
@@ -7364,6 +7225,7 @@ data class EkfState(
     val bearingRad: Estimate<Double> = Estimate(0.0, 0.05),
     val compassBiasRad: Estimate<Double> = Estimate(0.0, 0.05),
     val strideLengthMeters: Estimate<Double> = Estimate(0.75, 0.01),
+    val altitudeMeters: Double = 0.0,
     val stepCount: Int = 0,
     val gpsFixCount: Int = 0,
     val activeGpsIntervalMs: Long = 1000L,
@@ -7376,6 +7238,443 @@ data class EkfState(
         }
 }
 
+// --- FILE: app/src/main/java/com/example/irishhike/ui/map/MapLayerDrawers.kt ---
+
+package com.example.irishhike.ui.map
+
+import android.content.Context
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import com.example.irishhike.model.Leg
+import com.example.irishhike.util.OsmTileManager
+import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.round
+
+/**
+ * Shared stateless DrawScope renderers for map layers.
+ */
+object MapLayerDrawers {
+
+    fun DrawScope.drawOsmTilesLayer(
+        camera: MapCamera,
+        context: Context,
+        sharedTilePaint: android.graphics.Paint,
+        sharedPolyMatrix: android.graphics.Matrix,
+        sharedSrcPoly: FloatArray,
+        sharedDstPoly: FloatArray
+    ) {
+        if (camera.currentScale <= 0.0) return
+
+        try {
+            val autoZoom = round(kotlin.math.log2(93113.0 * camera.currentScale)).toInt().coerceIn(8, 17)
+            val baseZoom = autoZoom.coerceAtMost(14)
+            val bounds = camera.getVisibleMetricBounds()
+
+            val drawSingleTile: (com.example.irishhike.util.MetricTileCorners, Boolean) -> Unit = { tile, fromCacheOnly ->
+                val corners = OsmTileManager.getTileCorners(tile.zoom, tile.tileX, tile.tileY)
+
+                val pNW = camera.toScreenOffset(corners.nwMetric.x, corners.nwMetric.y)
+                val pNE = camera.toScreenOffset(corners.neMetric.x, corners.neMetric.y)
+                val pSE = camera.toScreenOffset(corners.seMetric.x, corners.seMetric.y)
+                val pSW = camera.toScreenOffset(corners.swMetric.x, corners.swMetric.y)
+
+                if (pNW.x.isFinite() && pNW.y.isFinite() &&
+                    pNE.x.isFinite() && pNE.y.isFinite() &&
+                    pSE.x.isFinite() && pSE.y.isFinite() &&
+                    pSW.x.isFinite() && pSW.y.isFinite()
+                ) {
+                    sharedDstPoly[0] = pNW.x; sharedDstPoly[1] = pNW.y
+                    sharedDstPoly[2] = pNE.x; sharedDstPoly[3] = pNE.y
+                    sharedDstPoly[4] = pSE.x; sharedDstPoly[5] = pSE.y
+                    sharedDstPoly[6] = pSW.x; sharedDstPoly[7] = pSW.y
+
+                    sharedPolyMatrix.reset()
+                    if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {
+                        val tileImageBitmap = if (fromCacheOnly) {
+                            OsmTileManager.getTileBitmapFromCacheOnly(context, tile.zoom, tile.tileX, tile.tileY)
+                        } else {
+                            OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY)
+                        }
+
+                        if (tileImageBitmap != null) {
+                            val androidBitmap = tileImageBitmap.asAndroidBitmap()
+                            if (!androidBitmap.isRecycled) {
+                                drawContext.canvas.nativeCanvas.save()
+                                drawContext.canvas.nativeCanvas.concat(sharedPolyMatrix)
+                                drawContext.canvas.nativeCanvas.drawBitmap(androidBitmap, 0f, 0f, sharedTilePaint)
+                                drawContext.canvas.nativeCanvas.restore()
+                            }
+                        }
+                    }
+                }
+            }
+
+            val baseTiles = OsmTileManager.getTilesForArea(
+                minX = bounds.minX - 500.0, maxX = bounds.maxX + 500.0,
+                minY = bounds.minY - 500.0, maxY = bounds.maxY + 500.0,
+                zoom = baseZoom
+            )
+            for (tile in baseTiles) {
+                drawSingleTile(tile, false)
+            }
+
+            if (autoZoom > 14) {
+                val highResTiles = OsmTileManager.getTilesForArea(
+                    minX = bounds.minX - 200.0, maxX = bounds.maxX + 200.0,
+                    minY = bounds.minY - 200.0, maxY = bounds.maxY + 200.0,
+                    zoom = autoZoom
+                )
+                for (tile in highResTiles) {
+                    drawSingleTile(tile, true)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun DrawScope.drawRouteLegsLayer(
+        camera: MapCamera,
+        legs: List<Leg>,
+        activeLeg: Leg? = null,
+        defaultColor: Color = Color(0xFF38BDF8),
+        activeColor: Color = Color(0xFFFFD700),
+        baseStrokeWidth: Float = 3.0f
+    ) {
+        val strokeScale = camera.zoomScale.coerceIn(0.5f, 3.0f)
+        for (leg in legs) {
+            val startOffset = camera.toScreenOffset(leg.start.x, leg.start.y)
+            val targetOffset = camera.toScreenOffset(leg.target.x, leg.target.y)
+
+            if (!camera.isScreenVisible(startOffset, 80f) && !camera.isScreenVisible(targetOffset, 80f)) {
+                continue
+            }
+
+            val isActive = (leg == activeLeg)
+            val color = if (isActive) activeColor else defaultColor
+            val width = if (isActive) baseStrokeWidth * 1.6f else baseStrokeWidth
+
+            drawLine(
+                color = color,
+                start = startOffset,
+                end = targetOffset,
+                strokeWidth = width * strokeScale
+            )
+        }
+    }
+
+    fun DrawScope.drawGridlinesLayer(
+        camera: MapCamera,
+        textMeasurer: TextMeasurer,
+        show1kmGrid: Boolean,
+        show100mGrid: Boolean
+    ) {
+        if (!show1kmGrid && !show100mGrid) return
+        val bounds = camera.getVisibleMetricBounds()
+        val curSpanX = (bounds.maxX - bounds.minX).coerceAtLeast(1.0)
+        val curSpanY = (bounds.maxY - bounds.minY).coerceAtLeast(1.0)
+        val maxSpan = maxOf(curSpanX, curSpanY)
+        val minSpan = minOf(curSpanX, curSpanY)
+
+        val minMajorStepRequired = maxSpan / 5.0
+        val maxMajorStepAllowed = (minSpan / 2.0) * 10.0
+
+        var powerK = ceil(log10(minMajorStepRequired.coerceAtLeast(1.0))).toInt()
+        if (10.0.pow(powerK.toDouble()) > maxMajorStepAllowed && powerK > 0) {
+            powerK--
+        }
+
+        val clampedPowerK = powerK.coerceIn(0, 5)
+        val majorStep = 10.0.pow(clampedPowerK.toDouble()).toInt().coerceAtLeast(1)
+        val minorStep = (majorStep / 10).coerceAtLeast(1)
+
+        if (show100mGrid) {
+            val minorSpacingPx = minorStep * camera.currentScale
+            if (minorSpacingPx >= 3.0) {
+                val startMinorX = (floor(bounds.minX / minorStep) * minorStep).toInt()
+                val endMinorX = (ceil(bounds.maxX / minorStep) * minorStep).toInt()
+
+                for (xM in startMinorX..endMinorX step minorStep) {
+                    if (xM % majorStep == 0) continue
+                    drawLine(
+                        color = Color(0xFF38BDF8).copy(alpha = 0.28f),
+                        start = camera.toScreenOffset(xM.toDouble(), bounds.minY),
+                        end = camera.toScreenOffset(xM.toDouble(), bounds.maxY),
+                        strokeWidth = 1.0f
+                    )
+                }
+
+                val startMinorY = (floor(bounds.minY / minorStep) * minorStep).toInt()
+                val endMinorY = (ceil(bounds.maxY / minorStep) * minorStep).toInt()
+
+                for (yM in startMinorY..endMinorY step minorStep) {
+                    if (yM % majorStep == 0) continue
+                    drawLine(
+                        color = Color(0xFF38BDF8).copy(alpha = 0.28f),
+                        start = camera.toScreenOffset(bounds.minX, yM.toDouble()),
+                        end = camera.toScreenOffset(bounds.maxX, yM.toDouble()),
+                        strokeWidth = 1.0f
+                    )
+                }
+            }
+        }
+
+        if (show1kmGrid) {
+            val startMajorX = (floor(bounds.minX / majorStep) * majorStep).toInt()
+            val endMajorX = (ceil(bounds.maxX / majorStep) * majorStep).toInt()
+
+            for (xM in startMajorX..endMajorX step majorStep) {
+                val p1 = camera.toScreenOffset(xM.toDouble(), bounds.minY)
+                val p2 = camera.toScreenOffset(xM.toDouble(), bounds.maxY)
+                drawLine(
+                    color = Color(0xFF00E5FF).copy(alpha = 0.70f),
+                    start = p1,
+                    end = p2,
+                    strokeWidth = 2.0f
+                )
+
+                val labelStr = formatGridLabel(xM, clampedPowerK)
+                val textResult = textMeasurer.measure(
+                    text = labelStr,
+                    style = TextStyle(color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                )
+                val textWidth = textResult.size.width.toFloat()
+                val textHeight = textResult.size.height.toFloat()
+
+                if (p1.x in (textWidth + 8f)..(camera.widthPx - 8f)) {
+                    val labelX = p1.x - textWidth - 4f
+                    val labelY = camera.heightPx - textHeight - 12f
+
+                    drawRect(
+                        color = Color.Black.copy(alpha = 0.60f),
+                        topLeft = Offset(labelX - 3f, labelY - 2f),
+                        size = Size(textWidth + 6f, textHeight + 4f)
+                    )
+                    drawText(textResult, topLeft = Offset(labelX, labelY))
+                }
+            }
+
+            val startMajorY = (floor(bounds.minY / majorStep) * majorStep).toInt()
+            val endMajorY = (ceil(bounds.maxY / majorStep) * majorStep).toInt()
+
+            for (yM in startMajorY..endMajorY step majorStep) {
+                val p1 = camera.toScreenOffset(bounds.minX, yM.toDouble())
+                val p2 = camera.toScreenOffset(bounds.maxX, yM.toDouble())
+                drawLine(
+                    color = Color(0xFF00E5FF).copy(alpha = 0.70f),
+                    start = p1,
+                    end = p2,
+                    strokeWidth = 2.0f
+                )
+
+                val labelStr = formatGridLabel(yM, clampedPowerK)
+                val textResult = textMeasurer.measure(
+                    text = labelStr,
+                    style = TextStyle(color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                )
+                val textWidth = textResult.size.width.toFloat()
+                val textHeight = textResult.size.height.toFloat()
+
+                if (p1.y in (textHeight + 8f)..(camera.heightPx - textHeight - 24f)) {
+                    val labelX = 12f
+                    val labelY = p1.y - textHeight - 2f
+
+                    drawRect(
+                        color = Color.Black.copy(alpha = 0.60f),
+                        topLeft = Offset(labelX - 3f, labelY - 2f),
+                        size = Size(textWidth + 6f, textHeight + 4f)
+                    )
+                    drawText(textResult, topLeft = Offset(labelX, labelY))
+                }
+            }
+        }
+    }
+
+    private fun formatGridLabel(coordMeters: Int, power: Int): String {
+        val localMeters = (coordMeters % 100000).let { if (it < 0) it + 100000 else it }
+        return when (power) {
+            0 -> String.format(Locale.US, "%05d", localMeters)
+            1 -> String.format(Locale.US, "%04d", localMeters / 10)
+            2 -> String.format(Locale.US, "%03d", localMeters / 100)
+            3 -> String.format(Locale.US, "%02d", (localMeters / 1000) % 100)
+            4 -> String.format(Locale.US, "%d0", (localMeters / 10000) % 10)
+            else -> String.format(Locale.US, "%d", coordMeters / 1000)
+        }
+    }
+}
+
+// --- FILE: app/src/main/java/com/example/irishhike/ui/map/MapCamera.kt ---
+
+package com.example.irishhike.ui.map
+
+import androidx.compose.ui.geometry.Offset
+import com.example.irishhike.model.Leg
+import com.example.irishhike.model.Location
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.min
+import kotlin.math.sin
+
+data class MetricBounds(
+    val minX: Double,
+    val maxX: Double,
+    val minY: Double,
+    val maxY: Double
+)
+
+/**
+ * Camera model encapsulating coordinate projections (Irish Grid meters ↔ screen canvas pixels)
+ * in both North-Up and rotated Leg View modes.
+ */
+class MapCamera(
+    val widthPx: Float,
+    val heightPx: Float,
+    val zoomScale: Float = 1f,
+    val panOffset: Offset = Offset.Zero,
+    val isLegView: Boolean = false,
+    val activeLeg: Leg? = null,
+    val previousLeg: Leg? = null,
+    val transitionProgress: Float = 1.0f,
+    val baseBounds: MetricBounds = MetricBounds(0.0, 100.0, 0.0, 100.0)
+) {
+    val originCx: Float = widthPx / 2f
+    val originCy: Float = heightPx / 2f
+    val centerX: Double = (baseBounds.minX + baseBounds.maxX) / 2.0
+    val centerY: Double = (baseBounds.minY + baseBounds.maxY) / 2.0
+
+    private val legStart = activeLeg?.start
+    private val legTarget = activeLeg?.target
+    private val prevStart = previousLeg?.start
+    private val prevTarget = previousLeg?.target
+
+    val interpStartX: Double = if (transitionProgress < 1.0f && prevStart != null && legStart != null) {
+        prevStart.x + transitionProgress * (legStart.x - prevStart.x)
+    } else legStart?.x ?: 0.0
+
+    val interpStartY: Double = if (transitionProgress < 1.0f && prevStart != null && legStart != null) {
+        prevStart.y + transitionProgress * (legStart.y - prevStart.y)
+    } else legStart?.y ?: 0.0
+
+    val interpTargetX: Double = if (transitionProgress < 1.0f && prevTarget != null && legTarget != null) {
+        prevTarget.x + transitionProgress * (legTarget.x - prevTarget.x)
+    } else legTarget?.x ?: 1.0
+
+    val interpTargetY: Double = if (transitionProgress < 1.0f && prevTarget != null && legTarget != null) {
+        prevTarget.y + transitionProgress * (legTarget.y - prevTarget.y)
+    } else legTarget?.y ?: 1.0
+
+    val legDx: Double = interpTargetX - interpStartX
+    val legDy: Double = interpTargetY - interpStartY
+    val legLen: Double = hypot(legDx, legDy).coerceAtLeast(1.0)
+    val ux: Double = legDx / legLen
+    val uy: Double = legDy / legLen
+    val vx: Double = uy
+    val vy: Double = -ux
+
+    private val spanX = (baseBounds.maxX - baseBounds.minX).coerceAtLeast(1.0)
+    private val spanY = (baseBounds.maxY - baseBounds.minY).coerceAtLeast(1.0)
+    private val baseScale = min((widthPx * 0.90f) / spanX.toFloat(), (heightPx * 0.90f) / spanY.toFloat())
+
+    val currentScale: Double = if (isLegView && legStart != null) {
+        ((min(widthPx, heightPx) / (legLen * 1.35)) * zoomScale).toDouble()
+    } else {
+        (baseScale * zoomScale).toDouble()
+    }
+
+    private val spanYLeg = legLen * 1.35
+    private val spanXLeg = spanYLeg * (widthPx / heightPx).coerceIn(0.5f, 2.0f)
+    private val scaleLeg = min(widthPx / spanXLeg, heightPx / spanYLeg) * zoomScale
+
+    /**
+     * Converts Irish National Grid metric coordinates (x, y) to screen canvas pixels.
+     */
+    fun toScreenOffset(xMeters: Double, yMeters: Double): Offset {
+        return if (isLegView && legStart != null) {
+            val apx = xMeters - interpStartX
+            val apy = yMeters - interpStartY
+            val progress = apx * ux + apy * uy
+            val offset = apx * vx + apy * vy
+
+            val cx = originCx + (offset * scaleLeg).toFloat() + panOffset.x
+            val shiftY = legLen * 0.10
+            val cy = (originCy + ((spanYLeg / 2.0) - progress - shiftY) * scaleLeg + panOffset.y).toFloat()
+            Offset(cx, cy)
+        } else {
+            val cx = originCx + ((xMeters - centerX) * currentScale).toFloat() + panOffset.x
+            val cy = originCy - ((yMeters - centerY) * currentScale).toFloat() + panOffset.y
+            Offset(cx, cy)
+        }
+    }
+
+    /**
+     * Inverse projection: converts screen touch pixels (e.g. from dragging a waypoint pin)
+     * back into Irish Grid metric coordinates (x, y).
+     */
+    fun toMetricLocation(screenOffset: Offset): Location {
+        return if (isLegView && legStart != null) {
+            val offset = (screenOffset.x - originCx - panOffset.x) / scaleLeg
+            val shiftY = legLen * 0.10
+            val progress = (spanYLeg / 2.0) - shiftY - ((screenOffset.y - originCy - panOffset.y) / scaleLeg)
+
+            val apx = progress * ux + offset * vx
+            val apy = progress * uy + offset * vy
+            Location(interpStartX + apx, interpStartY + apy)
+        } else {
+            val xMeters = centerX + (screenOffset.x - originCx - panOffset.x) / currentScale
+            val yMeters = centerY - (screenOffset.y - originCy - panOffset.y) / currentScale
+            Location(xMeters, yMeters)
+        }
+    }
+
+    /**
+     * Computes the visible metric bounding box for tile and gridline fetching.
+     */
+    fun getVisibleMetricBounds(): MetricBounds {
+        return if (isLegView && legStart != null) {
+            val legMidX = (interpStartX + interpTargetX) / 2.0
+            val legMidY = (interpStartY + interpTargetY) / 2.0
+            val diagMeters = (hypot(widthPx.toDouble(), heightPx.toDouble()) / currentScale) / 2.0 + 400.0
+            MetricBounds(
+                minX = legMidX - diagMeters,
+                maxX = legMidX + diagMeters,
+                minY = legMidY - diagMeters,
+                maxY = legMidY + diagMeters
+            )
+        } else {
+            val leftMeters = centerX + (0f - originCx - panOffset.x) / currentScale
+            val rightMeters = centerX + (widthPx - originCx - panOffset.x) / currentScale
+            val topMeters = centerY - (0f - originCy - panOffset.y) / currentScale
+            val bottomMeters = centerY - (heightPx - originCy - panOffset.y) / currentScale
+            val margin = 50.0 / currentScale
+            MetricBounds(
+                minX = minOf(leftMeters, rightMeters) - margin,
+                maxX = maxOf(leftMeters, rightMeters) + margin,
+                minY = minOf(topMeters, bottomMeters) - margin,
+                maxY = maxOf(topMeters, bottomMeters) + margin
+            )
+        }
+    }
+
+    /**
+     * Checks if a screen pixel offset is currently visible within the canvas viewport.
+     */
+    fun isScreenVisible(offset: Offset, marginPx: Float = 60f): Boolean {
+        return offset.x in -marginPx..(widthPx + marginPx) &&
+                offset.y in -marginPx..(heightPx + marginPx)
+    }
+}
 
 // --- FILE: app/src/main/java/com/example/irishhike/ui/ControlPanel.kt ---
 
@@ -7894,7 +8193,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
@@ -7907,6 +8205,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.irishhike.model.Route
 import com.example.irishhike.model.Waypoint
+import com.example.irishhike.ui.map.MapCamera
+import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
+import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
 import com.example.irishhike.util.OsmTileManager
 import kotlin.math.hypot
@@ -7917,9 +8218,6 @@ enum class RouteEditorViewMode {
     SPREADSHEET
 }
 
-/**
- * Converts metric Irish National Grid (x, y) into a 10-figure alphanumeric reference (e.g. W5783271142).
- */
 fun toIrishGridRef(x: Double, y: Double): String {
     val gridLetters = arrayOf(
         arrayOf('A', 'B', 'C', 'D', 'E'),
@@ -8010,7 +8308,6 @@ fun RouteEditorScreen(
     var viewMode by remember { mutableStateOf(RouteEditorViewMode.MAP) }
     var selectedWaypointIndex by remember { mutableStateOf<Int?>(null) }
 
-    // Map Pan & Zoom states
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
@@ -8018,7 +8315,6 @@ fun RouteEditorScreen(
     var pendingCsvToSave by remember { mutableStateOf<String?>(null) }
     var pendingRouteToSave by remember { mutableStateOf<Route?>(null) }
 
-    // System Document Creator launcher for guaranteed write permissions across Android storage
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv")
     ) { targetUri: Uri? ->
@@ -8047,7 +8343,6 @@ fun RouteEditorScreen(
             sourceUri = initialRoute?.sourceUri
         )
 
-        // Save with alphanumeric Irish Grid reference in one column
         val header = "name,grid_ref,altitude"
         val rows = waypoints.map { wp ->
             "${wp.name},${toIrishGridRef(wp.x, wp.y)},${wp.altitude.toInt()}"
@@ -8313,6 +8608,7 @@ fun MapRouteEditor(
         }
     }
 
+    // Compute route bounding box
     var minX = Double.MAX_VALUE
     var maxX = -Double.MAX_VALUE
     var minY = Double.MAX_VALUE
@@ -8324,22 +8620,18 @@ fun MapRouteEditor(
         if (wp.y > maxY) maxY = wp.y
     }
     val padding = maxOf(250.0, maxOf(maxX - minX, maxY - minY) * 0.15)
-    val spanX = maxOf(400.0, maxX - minX + padding * 2)
-    val spanY = maxOf(400.0, maxY - minY + padding * 2)
-    val centerX = (minX + maxX) / 2.0
-    val centerY = (minY + maxY) / 2.0
+    val bounds = MetricBounds(
+        minX = minX - padding,
+        maxX = maxX + padding,
+        minY = minY - padding,
+        maxY = maxY + padding
+    )
 
     val currentWaypoints by rememberUpdatedState(waypoints)
     val currentZoomScale by rememberUpdatedState(zoomScale)
     val currentPanOffset by rememberUpdatedState(panOffset)
-    val currentSpanX by rememberUpdatedState(spanX)
-    val currentSpanY by rememberUpdatedState(spanY)
-    val currentCenterX by rememberUpdatedState(centerX)
-    val currentCenterY by rememberUpdatedState(centerY)
 
-    Box(
-        modifier = modifier.fillMaxSize()
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -8353,6 +8645,15 @@ fun MapRouteEditor(
                         while (true) {
                             val event = awaitPointerEvent()
                             val activePointers = event.changes.filter { it.pressed }
+
+                            val camera = MapCamera(
+                                widthPx = size.width.toFloat(),
+                                heightPx = size.height.toFloat(),
+                                zoomScale = currentZoomScale,
+                                panOffset = currentPanOffset,
+                                isLegView = false,
+                                baseBounds = bounds
+                            )
 
                             if (activePointers.isEmpty()) {
                                 if (!hasMoved) {
@@ -8372,21 +8673,6 @@ fun MapRouteEditor(
                                 val pointer = activePointers[0]
                                 val isDown = event.changes.any { !it.previousPressed && it.pressed }
 
-                                val widthPx = size.width.toFloat()
-                                val heightPx = size.height.toFloat()
-                                val baseScale = minOf(
-                                    (widthPx * 0.85f) / currentSpanX.toFloat(),
-                                    (heightPx * 0.85f) / currentSpanY.toFloat()
-                                ) * currentZoomScale
-                                val originCx = widthPx / 2f + currentPanOffset.x
-                                val originCy = heightPx / 2f + currentPanOffset.y
-
-                                fun toOffset(x: Double, y: Double): Offset {
-                                    val cx = originCx + ((x - currentCenterX) * baseScale).toFloat()
-                                    val cy = originCy - ((y - currentCenterY) * baseScale).toFloat()
-                                    return Offset(cx, cy)
-                                }
-
                                 if (isDown) {
                                     downPos = pointer.position
                                     hasMoved = false
@@ -8394,7 +8680,7 @@ fun MapRouteEditor(
                                     touchedPlusIdx = null
 
                                     for (i in currentWaypoints.indices.reversed()) {
-                                        val p = toOffset(currentWaypoints[i].x, currentWaypoints[i].y)
+                                        val p = camera.toScreenOffset(currentWaypoints[i].x, currentWaypoints[i].y)
                                         if (hypot((pointer.position.x - p.x).toDouble(), (pointer.position.y - p.y).toDouble()) <= 44.0) {
                                             touchedWaypointIdx = i
                                             draggingIndex = i
@@ -8404,8 +8690,8 @@ fun MapRouteEditor(
 
                                     if (touchedWaypointIdx == null) {
                                         for (i in 0 until currentWaypoints.size - 1) {
-                                            val p1 = toOffset(currentWaypoints[i].x, currentWaypoints[i].y)
-                                            val p2 = toOffset(currentWaypoints[i + 1].x, currentWaypoints[i + 1].y)
+                                            val p1 = camera.toScreenOffset(currentWaypoints[i].x, currentWaypoints[i].y)
+                                            val p2 = camera.toScreenOffset(currentWaypoints[i + 1].x, currentWaypoints[i + 1].y)
                                             val mid = Offset((p1.x + p2.x) / 2f, (p1.y + p2.y) / 2f)
                                             if (hypot((pointer.position.x - mid.x).toDouble(), (pointer.position.y - mid.y).toDouble()) <= 38.0) {
                                                 touchedPlusIdx = i
@@ -8420,20 +8706,16 @@ fun MapRouteEditor(
                                     }
 
                                     if (hasMoved) {
-                                        if (touchedWaypointIdx != null) {
-                                            if (touchedWaypointIdx in currentWaypoints.indices) {
-                                                val cur = currentWaypoints[touchedWaypointIdx]
-                                                val deltaX = delta.x / baseScale
-                                                val deltaY = -delta.y / baseScale
-                                                onWaypointMoved(
-                                                    touchedWaypointIdx,
-                                                    round(cur.x + deltaX),
-                                                    round(cur.y + deltaY)
-                                                )
-                                            }
+                                        if (touchedWaypointIdx != null && touchedWaypointIdx in currentWaypoints.indices) {
+                                            // Unified inverse projection: converts screen touch directly to metric coordinates
+                                            val newLocation = camera.toMetricLocation(pointer.position)
+                                            onWaypointMoved(
+                                                touchedWaypointIdx,
+                                                round(newLocation.x),
+                                                round(newLocation.y)
+                                            )
                                         } else {
-                                            val newPan = currentPanOffset + delta
-                                            onZoomPanChange(currentZoomScale, newPan)
+                                            onZoomPanChange(currentZoomScale, currentPanOffset + delta)
                                         }
                                         pointer.consume()
                                     }
@@ -8475,80 +8757,29 @@ fun MapRouteEditor(
                     }
                 }
         ) {
-            val widthPx = size.width
-            val heightPx = size.height
-            val baseScale = minOf(
-                (widthPx * 0.85f) / spanX.toFloat(),
-                (heightPx * 0.85f) / spanY.toFloat()
-            ) * zoomScale
-            val originCx = widthPx / 2f + panOffset.x
-            val originCy = heightPx / 2f + panOffset.y
+            val camera = MapCamera(
+                widthPx = size.width,
+                heightPx = size.height,
+                zoomScale = zoomScale,
+                panOffset = panOffset,
+                isLegView = false,
+                baseBounds = bounds
+            )
 
-            fun toOffset(x: Double, y: Double): Offset {
-                val sx = originCx + (x - centerX).toFloat() * baseScale
-                val sy = originCy - (y - centerY).toFloat() * baseScale
-                return Offset(sx, sy)
-            }
+            // Draw Unified Offline OSM Tiles Layer
+            drawOsmTilesLayer(
+                camera = camera,
+                context = context,
+                sharedTilePaint = sharedTilePaint,
+                sharedPolyMatrix = sharedPolyMatrix,
+                sharedSrcPoly = sharedSrcPoly,
+                sharedDstPoly = sharedDstPoly
+            )
 
-            try {
-                if (OsmTileManager.tileCacheVersion.intValue < 0) return@Canvas
-
-                val currentScale = baseScale.toDouble()
-                val autoZoom = round(kotlin.math.log2(93113.0 * currentScale)).toInt().coerceIn(10, 17)
-
-                val leftMeters = centerX + (0f - originCx) / currentScale
-                val rightMeters = centerX + (widthPx - originCx) / currentScale
-                val topMeters = centerY - (0f - originCy) / currentScale
-                val bottomMeters = centerY - (heightPx - originCy) / currentScale
-
-                val minVisX = minOf(leftMeters, rightMeters) - 400.0
-                val maxVisX = maxOf(leftMeters, rightMeters) + 400.0
-                val minVisY = minOf(topMeters, bottomMeters) - 400.0
-                val maxVisY = maxOf(topMeters, bottomMeters) + 400.0
-
-                val topoTiles = OsmTileManager.getTilesForArea(
-                    minX = minVisX, maxX = maxVisX, minY = minVisY, maxY = maxVisY, zoom = autoZoom
-                )
-
-                for (tile in topoTiles) {
-                    val pNW = toOffset(tile.nwMetric.x, tile.nwMetric.y)
-                    val pNE = toOffset(tile.neMetric.x, tile.neMetric.y)
-                    val pSE = toOffset(tile.seMetric.x, tile.seMetric.y)
-                    val pSW = toOffset(tile.swMetric.x, tile.swMetric.y)
-
-                    if (pNW.x.isFinite() && pNW.y.isFinite() &&
-                        pNE.x.isFinite() && pNE.y.isFinite() &&
-                        pSE.x.isFinite() && pSE.y.isFinite() &&
-                        pSW.x.isFinite() && pSW.y.isFinite()
-                    ) {
-                        sharedDstPoly[0] = pNW.x; sharedDstPoly[1] = pNW.y
-                        sharedDstPoly[2] = pNE.x; sharedDstPoly[3] = pNE.y
-                        sharedDstPoly[4] = pSE.x; sharedDstPoly[5] = pSE.y
-                        sharedDstPoly[6] = pSW.x; sharedDstPoly[7] = pSW.y
-
-                        sharedPolyMatrix.reset()
-                        if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {
-                            val bitmap = OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY)
-                            if (bitmap != null) {
-                                val androidBitmap = bitmap.asAndroidBitmap()
-                                if (!androidBitmap.isRecycled) {
-                                    drawContext.canvas.nativeCanvas.save()
-                                    drawContext.canvas.nativeCanvas.concat(sharedPolyMatrix)
-                                    drawContext.canvas.nativeCanvas.drawBitmap(androidBitmap, 0f, 0f, sharedTilePaint)
-                                    drawContext.canvas.nativeCanvas.restore()
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-                // Graceful fallback
-            }
-
-            // Draw Route Segments
+            // Draw Route Segments with '+' Insertion Nodes
             for (i in 0 until waypoints.size - 1) {
-                val p1 = toOffset(waypoints[i].x, waypoints[i].y)
-                val p2 = toOffset(waypoints[i + 1].x, waypoints[i + 1].y)
+                val p1 = camera.toScreenOffset(waypoints[i].x, waypoints[i].y)
+                val p2 = camera.toScreenOffset(waypoints[i + 1].x, waypoints[i + 1].y)
 
                 drawLine(
                     color = Color(0xFF0F172A).copy(alpha = 0.85f),
@@ -8574,7 +8805,7 @@ fun MapRouteEditor(
 
             // Draw Waypoint Markers
             waypoints.forEachIndexed { index, wp ->
-                val pos = toOffset(wp.x, wp.y)
+                val pos = camera.toScreenOffset(wp.x, wp.y)
                 val isSelected = selectedWaypointIndex == index
                 val isDragging = draggingIndex == index
                 val isStart = index == 0
@@ -8704,7 +8935,6 @@ fun SpreadsheetRouteEditor(
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        // Table Header
         Surface(
             shape = RoundedCornerShape(4.dp),
             color = Color(0xFF1E293B),
@@ -8751,7 +8981,6 @@ fun SpreadsheetRouteEditor(
                             modifier = Modifier.width(20.dp)
                         )
 
-                        // 1. Name cell
                         SpreadsheetCell(
                             value = wp.name,
                             onValueChange = { newName ->
@@ -8762,7 +8991,6 @@ fun SpreadsheetRouteEditor(
                             modifier = Modifier.weight(1.0f)
                         )
 
-                        // 2. Alphanumeric Grid Ref cell (e.g. W5783271142)
                         SpreadsheetCell(
                             value = toIrishGridRef(wp.x, wp.y),
                             onValueChange = { newRef ->
@@ -8781,7 +9009,6 @@ fun SpreadsheetRouteEditor(
                             modifier = Modifier.weight(1.4f)
                         )
 
-                        // 3. Altitude cell
                         SpreadsheetCell(
                             value = wp.altitude.toInt().toString(),
                             onValueChange = { newAltStr ->
@@ -8794,7 +9021,6 @@ fun SpreadsheetRouteEditor(
                             keyboardType = KeyboardType.Number
                         )
 
-                        // 4. In-place action buttons (Up, Down, Plus, Delete)
                         Row(
                             modifier = Modifier.weight(1.2f),
                             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -9406,7 +9632,7 @@ fun HikeNavigationPanel(
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            // Line 1: Leg number + Prev / Next / Edit buttons
+            // Line 1: Leg number + navigation buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -9463,20 +9689,30 @@ fun HikeNavigationPanel(
                 }
             }
 
-            // Line 2: Start waypoint, bearing, distance, target waypoint
+            // Line 2: Start waypoint -> bearing & distance -> Target waypoint (+ climb remaining)
             val startName = activeLeg?.start?.name?.ifBlank { "Start" } ?: "Start"
             val targetName = activeLeg?.target?.name?.ifBlank { "Target" } ?: "Target"
             val legBearing = if (activeLeg != null) activeLeg.start.bearingTo(activeLeg.target) else 0.0
             val legLength = if (activeLeg != null) activeLeg.start.distanceTo(activeLeg.target) else 0.0
 
+            val currentAlt = activeEkfState.altitudeMeters
+            val targetAlt = activeLeg?.target?.altitude ?: 0.0
+            val climbRemaining = if (targetAlt > 0.0 && currentAlt > 0.0) (targetAlt - currentAlt).toInt() else null
+
+            val climbText = when {
+                climbRemaining != null && climbRemaining > 5 -> " • ▲ ${climbRemaining}m climb"
+                climbRemaining != null && climbRemaining < -15 -> " • ▼ ${-climbRemaining}m descent"
+                else -> ""
+            }
+
             Text(
-                text = "$startName ➔ %03.0f° • %.0fm ➔ $targetName".format(Locale.US, legBearing, legLength),
+                text = "$startName ➔ %03.0f° • %.0fm$climbText ➔ $targetName".format(Locale.US, legBearing, legLength),
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFF9FB3C8),
                 fontWeight = FontWeight.SemiBold
             )
 
-            // Line 3: Hiker current coordinates, bearing, distance to target, speed
+            // Line 3: Hiker current coordinates, bearing, distance to target, speed & altitude
             val hikerLoc = activeEkfState.position.value
             val gridRefStr = if (activeEkfState.isInitializedWithGps) {
                 val easting6 = ((hikerLoc.x.toInt() % 100000) / 100).coerceIn(0, 999)
@@ -9491,8 +9727,10 @@ fun HikeNavigationPanel(
             val distFromTarget = if (activeLeg != null) Math.hypot(activeLeg.target.x - hikerLoc.x, activeLeg.target.y - hikerLoc.y) else 0.0
             val speedMps = activeEkfState.speedMps.value
 
+            val altSuffix = if (currentAlt > 0.0) " %.0fm".format(currentAlt) else ""
+
             Text(
-                text = "Hiker: ($gridRefStr) %03.0f° %.0fm %.1fm/s".format(
+                text = "Hiker: ($gridRefStr) %03.0f° %.0fm %.1fm/s$altSuffix".format(
                     Locale.US,
                     normalizedBearing,
                     distFromTarget,
@@ -9565,10 +9803,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -9582,6 +9818,7 @@ import com.example.irishhike.config.BreadcrumbColorMode
 import com.example.irishhike.config.BreadcrumbConfig
 import com.example.irishhike.config.HikeConfig
 import com.example.irishhike.config.MapConfig
+import com.example.irishhike.config.NavigationPreset
 import com.example.irishhike.config.PhoneMount
 import com.example.irishhike.data.EkfState
 import com.example.irishhike.model.Breadcrumb
@@ -9589,6 +9826,11 @@ import com.example.irishhike.model.Leg
 import com.example.irishhike.model.Location
 import com.example.irishhike.model.Route
 import com.example.irishhike.model.Waypoint
+import com.example.irishhike.ui.map.MapCamera
+import com.example.irishhike.ui.map.MapLayerDrawers.drawGridlinesLayer
+import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
+import com.example.irishhike.ui.map.MapLayerDrawers.drawRouteLegsLayer
+import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
 import com.example.irishhike.util.OsmTileManager
 import com.example.irishhike.util.TileDownloadManifest
@@ -9598,13 +9840,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.ceil
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.hypot
-import kotlin.math.log10
 import kotlin.math.pow
-import kotlin.math.round
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -9922,337 +10160,58 @@ fun MapScreen(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             if (OsmTileManager.tileCacheVersion.intValue < 0) return@Canvas
-            val widthPx = size.width
-            val heightPx = size.height
 
-            val spanX = (viewportTracker.maxX - viewportTracker.minX).coerceAtLeast(1.0)
-            val spanY = (viewportTracker.maxY - viewportTracker.minY).coerceAtLeast(1.0)
-
-            val scaleX = (widthPx * 0.90f) / spanX.toFloat()
-            val scaleY = (heightPx * 0.90f) / spanY.toFloat()
-            val baseScale = minOf(scaleX, scaleY)
-
-            val originCx = widthPx / 2f
-            val originCy = heightPx / 2f
-
-            val centerX = (viewportTracker.minX + viewportTracker.maxX) / 2.0
-            val centerY = (viewportTracker.minY + viewportTracker.maxY) / 2.0
-
-            val legStart = activeLeg?.start
-            val legTarget = activeLeg?.target
-            val prevStart = previousLegState?.start
-            val prevTarget = previousLegState?.target
-
-            val interpStartX = if (transitionProgress < 1.0f && prevStart != null && legStart != null) {
-                prevStart.x + transitionProgress * (legStart.x - prevStart.x)
-            } else legStart?.x ?: 0.0
-
-            val interpStartY = if (transitionProgress < 1.0f && prevStart != null && legStart != null) {
-                prevStart.y + transitionProgress * (legStart.y - prevStart.y)
-            } else legStart?.y ?: 0.0
-
-            val interpTargetX = if (transitionProgress < 1.0f && prevTarget != null && legTarget != null) {
-                prevTarget.x + transitionProgress * (legTarget.x - prevTarget.x)
-            } else legTarget?.x ?: 1.0
-
-            val interpTargetY = if (transitionProgress < 1.0f && prevTarget != null && legTarget != null) {
-                prevTarget.y + transitionProgress * (legTarget.y - prevTarget.y)
-            } else legTarget?.y ?: 1.0
-
-            val legDx = interpTargetX - interpStartX
-            val legDy = interpTargetY - interpStartY
-            val legLen = hypot(legDx, legDy).coerceAtLeast(1.0)
-            val ux = legDx / legLen
-            val uy = legDy / legLen
-            val vx = uy
-            val vy = -ux
-
-            val currentScale: Double = if (isLegView && legStart != null) {
-                ((minOf(widthPx, heightPx) / (legLen * 1.35)) * zoomScale).toDouble()
-            } else {
-                (baseScale * zoomScale).toDouble()
-            }
-
-            fun toCanvasOffset(xMeters: Double, yMeters: Double): Offset {
-                if (isLegView && legStart != null) {
-                    val apx = xMeters - interpStartX
-                    val apy = yMeters - interpStartY
-
-                    val progress = apx * ux + apy * uy
-                    val offset = apx * vx + apy * vy
-
-                    val spanYLeg = legLen * 1.35
-                    val spanXLeg = spanYLeg * (widthPx / heightPx).coerceIn(0.5f, 2.0f)
-                    val scaleLeg = minOf(widthPx / spanXLeg, heightPx / spanYLeg) * zoomScale
-
-                    val cx = originCx + (offset * scaleLeg).toFloat() + panOffset.x
-                    val shiftY = legLen * 0.10
-                    val cy = (originCy + ((spanYLeg / 2.0) - progress - shiftY) * scaleLeg + panOffset.y).toFloat()
-
-                    return Offset(cx, cy)
-                } else {
-                    val cx = originCx + ((xMeters - centerX) * currentScale).toFloat() + panOffset.x
-                    val cy = originCy - ((yMeters - centerY) * currentScale).toFloat() + panOffset.y
-                    return Offset(cx, cy)
-                }
-            }
-
-            // Visible bounding box: In Leg View, centers on active leg using diagonal screen radius
-            val (minVisX, maxVisX, minVisY, maxVisY) = if (isLegView && legStart != null) {
-                val legMidX = (interpStartX + interpTargetX) / 2.0
-                val legMidY = (interpStartY + interpTargetY) / 2.0
-                val diagMeters = (hypot(widthPx.toDouble(), heightPx.toDouble()) / currentScale) / 2.0 + 400.0
-                arrayOf(
-                    legMidX - diagMeters,
-                    legMidX + diagMeters,
-                    legMidY - diagMeters,
-                    legMidY + diagMeters
+            // Construct unified camera
+            val camera = MapCamera(
+                widthPx = size.width,
+                heightPx = size.height,
+                zoomScale = zoomScale,
+                panOffset = panOffset,
+                isLegView = isLegView,
+                activeLeg = activeLeg,
+                previousLeg = previousLegState,
+                transitionProgress = transitionProgress,
+                baseBounds = MetricBounds(
+                    minX = viewportTracker.minX,
+                    maxX = viewportTracker.maxX,
+                    minY = viewportTracker.minY,
+                    maxY = viewportTracker.maxY
                 )
-            } else {
-                val leftMeters = centerX + (0f - originCx - panOffset.x) / currentScale
-                val rightMeters = centerX + (widthPx - originCx - panOffset.x) / currentScale
-                val topMeters = centerY - (0f - originCy - panOffset.y) / currentScale
-                val bottomMeters = centerY - (heightPx - originCy - panOffset.y) / currentScale
-                val margin = 50.0 / currentScale
-                arrayOf(
-                    minOf(leftMeters, rightMeters) - margin,
-                    maxOf(leftMeters, rightMeters) + margin,
-                    minOf(topMeters, bottomMeters) - margin,
-                    maxOf(topMeters, bottomMeters) + margin
+            )
+
+            // 1. Draw OSM Offline Background Tiles Layer
+            if (mapConfig.showOsmBackground) {
+                drawOsmTilesLayer(
+                    camera = camera,
+                    context = context,
+                    sharedTilePaint = sharedTilePaint,
+                    sharedPolyMatrix = sharedPolyMatrix,
+                    sharedSrcPoly = sharedSrcPoly,
+                    sharedDstPoly = sharedDstPoly
                 )
             }
 
-            // Canvas pixel margins for screen-space culling
-            val screenMarginPx = 60f
-            val minPx = -screenMarginPx
-            val maxPx = widthPx + screenMarginPx
-            val minPy = -screenMarginPx
-            val maxPy = heightPx + screenMarginPx
+            // 2. Draw Metric Gridlines Layer
+            drawGridlinesLayer(
+                camera = camera,
+                textMeasurer = textMeasurer,
+                show1kmGrid = show1kmGrid,
+                show100mGrid = show100mGrid
+            )
 
-            if (currentScale > 0.0) {
-                if (mapConfig.showOsmBackground) {
-                    try {
-                        val autoZoom = round(kotlin.math.log2(93113.0 * currentScale)).toInt().coerceIn(8, 17)
-                        val baseZoom = autoZoom.coerceAtMost(14)
-
-                        val drawSingleTile: (com.example.irishhike.util.MetricTileCorners, Boolean) -> Unit = { tile, fromCacheOnly ->
-                            val corners = OsmTileManager.getTileCorners(tile.zoom, tile.tileX, tile.tileY)
-
-                            val pNW = toCanvasOffset(corners.nwMetric.x, corners.nwMetric.y)
-                            val pNE = toCanvasOffset(corners.neMetric.x, corners.neMetric.y)
-                            val pSE = toCanvasOffset(corners.seMetric.x, corners.seMetric.y)
-                            val pSW = toCanvasOffset(corners.swMetric.x, corners.swMetric.y)
-
-                            if (pNW.x.isFinite() && pNW.y.isFinite() &&
-                                pNE.x.isFinite() && pNE.y.isFinite() &&
-                                pSE.x.isFinite() && pSE.y.isFinite() &&
-                                pSW.x.isFinite() && pSW.y.isFinite()) {
-
-                                sharedDstPoly[0] = pNW.x; sharedDstPoly[1] = pNW.y
-                                sharedDstPoly[2] = pNE.x; sharedDstPoly[3] = pNE.y
-                                sharedDstPoly[4] = pSE.x; sharedDstPoly[5] = pSE.y
-                                sharedDstPoly[6] = pSW.x; sharedDstPoly[7] = pSW.y
-
-                                sharedPolyMatrix.reset()
-                                if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {
-                                    val tileImageBitmap = if (fromCacheOnly) {
-                                        OsmTileManager.getTileBitmapFromCacheOnly(context, tile.zoom, tile.tileX, tile.tileY)
-                                    } else {
-                                        OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY)
-                                    }
-
-                                    if (tileImageBitmap != null) {
-                                        val androidBitmap = tileImageBitmap.asAndroidBitmap()
-                                        if (!androidBitmap.isRecycled) {
-                                            drawContext.canvas.nativeCanvas.save()
-                                            drawContext.canvas.nativeCanvas.concat(sharedPolyMatrix)
-                                            drawContext.canvas.nativeCanvas.drawBitmap(androidBitmap, 0f, 0f, sharedTilePaint)
-                                            drawContext.canvas.nativeCanvas.restore()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        val baseTiles = OsmTileManager.getTilesForArea(
-                            minX = minVisX - 500.0, maxX = maxVisX + 500.0, minY = minVisY - 500.0, maxY = maxVisY + 500.0, zoom = baseZoom
-                        )
-                        for (tile in baseTiles) {
-                            drawSingleTile(tile, false)
-                        }
-
-                        if (autoZoom > 14) {
-                            val highResTiles = OsmTileManager.getTilesForArea(
-                                minX = minVisX - 200.0, maxX = maxVisX + 200.0, minY = minVisY - 200.0, maxY = maxVisY + 200.0, zoom = autoZoom
-                            )
-                            for (tile in highResTiles) {
-                                drawSingleTile(tile, true)
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                val curSpanX = (maxVisX - minVisX).coerceAtLeast(1.0)
-                val curSpanY = (maxVisY - minVisY).coerceAtLeast(1.0)
-                val maxSpan = maxOf(curSpanX, curSpanY)
-                val minSpan = minOf(curSpanX, curSpanY)
-
-                val minMajorStepRequired = maxSpan / 5.0
-                val maxMajorStepAllowed = (minSpan / 2.0) * 10.0
-
-                var powerK = ceil(log10(minMajorStepRequired.coerceAtLeast(1.0))).toInt()
-                if (10.0.pow(powerK.toDouble()) > maxMajorStepAllowed && powerK > 0) {
-                    powerK--
-                }
-
-                val clampedPowerK = powerK.coerceIn(0, 5)
-                val majorStep = 10.0.pow(clampedPowerK.toDouble()).toInt().coerceAtLeast(1)
-                val minorStep = (majorStep / 10).coerceAtLeast(1)
-
-                if (show100mGrid) {
-                    val minorSpacingPx = minorStep * currentScale
-                    if (minorSpacingPx >= 3.0) {
-                        val startMinorX = (floor(minVisX / minorStep) * minorStep).toInt()
-                        val endMinorX = (ceil(maxVisX / minorStep) * minorStep).toInt()
-
-                        for (xM in startMinorX..endMinorX step minorStep) {
-                            if (xM % majorStep == 0) continue
-                            val p1 = toCanvasOffset(xM.toDouble(), minVisY)
-                            val p2 = toCanvasOffset(xM.toDouble(), maxVisY)
-                            drawLine(
-                                color = Color(0xFF38BDF8).copy(alpha = 0.28f),
-                                start = p1,
-                                end = p2,
-                                strokeWidth = 1.0f
-                            )
-                        }
-
-                        val startMinorY = (floor(minVisY / minorStep) * minorStep).toInt()
-                        val endMinorY = (ceil(maxVisY / minorStep) * minorStep).toInt()
-
-                        for (yM in startMinorY..endMinorY step minorStep) {
-                            if (yM % majorStep == 0) continue
-                            val p1 = toCanvasOffset(minVisX, yM.toDouble())
-                            val p2 = toCanvasOffset(maxVisX, yM.toDouble())
-                            drawLine(
-                                color = Color(0xFF38BDF8).copy(alpha = 0.28f),
-                                start = p1,
-                                end = p2,
-                                strokeWidth = 1.0f
-                            )
-                        }
-                    }
-                }
-
-                if (show1kmGrid) {
-                    val startMajorX = (floor(minVisX / majorStep) * majorStep).toInt()
-                    val endMajorX = (ceil(maxVisX / majorStep) * majorStep).toInt()
-
-                    for (xM in startMajorX..endMajorX step majorStep) {
-                        val p1 = toCanvasOffset(xM.toDouble(), minVisY)
-                        val p2 = toCanvasOffset(xM.toDouble(), maxVisY)
-                        drawLine(
-                            color = Color(0xFF00E5FF).copy(alpha = 0.70f),
-                            start = p1,
-                            end = p2,
-                            strokeWidth = 2.0f
-                        )
-
-                        val labelStr = formatGridLabel(xM, clampedPowerK)
-                        val textResult = textMeasurer.measure(
-                            text = labelStr,
-                            style = TextStyle(color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        )
-                        val textWidth = textResult.size.width.toFloat()
-                        val textHeight = textResult.size.height.toFloat()
-
-                        if (p1.x >= textWidth + 8f && p1.x <= widthPx - 8f) {
-                            val labelX = p1.x - textWidth - 4f
-                            val labelY = heightPx - textHeight - 12f
-
-                            drawRect(
-                                color = Color.Black.copy(alpha = 0.60f),
-                                topLeft = Offset(labelX - 3f, labelY - 2f),
-                                size = Size(textWidth + 6f, textHeight + 4f)
-                            )
-                            drawText(
-                                textLayoutResult = textResult,
-                                topLeft = Offset(labelX, labelY)
-                            )
-                        }
-                    }
-
-                    val startMajorY = (floor(minVisY / majorStep) * majorStep).toInt()
-                    val endMajorY = (ceil(maxVisY / majorStep) * majorStep).toInt()
-
-                    for (yM in startMajorY..endMajorY step majorStep) {
-                        val p1 = toCanvasOffset(minVisX, yM.toDouble())
-                        val p2 = toCanvasOffset(maxVisX, yM.toDouble())
-                        drawLine(
-                            color = Color(0xFF00E5FF).copy(alpha = 0.70f),
-                            start = p1,
-                            end = p2,
-                            strokeWidth = 2.0f
-                        )
-
-                        val labelStr = formatGridLabel(yM, clampedPowerK)
-                        val textResult = textMeasurer.measure(
-                            text = labelStr,
-                            style = TextStyle(color = Color(0xFF00E5FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        )
-                        val textWidth = textResult.size.width.toFloat()
-                        val textHeight = textResult.size.height.toFloat()
-
-                        if (p1.y >= textHeight + 8f && p1.y <= heightPx - textHeight - 24f) {
-                            val labelX = 12f
-                            val labelY = p1.y - textHeight - 2f
-
-                            drawRect(
-                                color = Color.Black.copy(alpha = 0.60f),
-                                topLeft = Offset(labelX - 3f, labelY - 2f),
-                                size = Size(textWidth + 6f, textHeight + 4f)
-                            )
-                            drawText(
-                                textLayoutResult = textResult,
-                                topLeft = Offset(labelX, labelY)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Draw route legs (connected waypoints)
-            route?.legs?.forEach { leg ->
-                val startOffset = toCanvasOffset(leg.start.x, leg.start.y)
-                val targetOffset = toCanvasOffset(leg.target.x, leg.target.y)
-
-                // Screen-space culling: skip only if both points are far off-screen
-                if ((startOffset.x < minPx && targetOffset.x < minPx) ||
-                    (startOffset.x > maxPx && targetOffset.x > maxPx) ||
-                    (startOffset.y < minPy && targetOffset.y < minPy) ||
-                    (startOffset.y > maxPy && targetOffset.y > maxPy)) {
-                    return@forEach
-                }
-
-                val isCurrentActiveLeg = (leg == activeLeg)
-                val legColor = if (isCurrentActiveLeg) Color(0xFFFFD700) else Color(0xFF38BDF8)
-                val strokeW = if (isCurrentActiveLeg) 5.0f else 3.0f
-
-                drawLine(
-                    color = legColor,
-                    start = startOffset,
-                    end = targetOffset,
-                    strokeWidth = strokeW * zoomScale.coerceIn(0.5f, 3f)
+            // 3. Draw Route Lines Layer
+            if (route != null) {
+                drawRouteLegsLayer(
+                    camera = camera,
+                    legs = route.legs,
+                    activeLeg = activeLeg
                 )
             }
 
-            // Draw waypoints
+            // 4. Draw Waypoint Markers & Labels
             route?.waypoints?.forEach { wp ->
-                val center = toCanvasOffset(wp.x, wp.y)
-                // Screen-space culling
-                if (center.x < minPx || center.x > maxPx || center.y < minPy || center.y > maxPy) {
-                    return@forEach
-                }
+                val center = camera.toScreenOffset(wp.x, wp.y)
+                if (!camera.isScreenVisible(center, 40f)) return@forEach
 
                 val isTarget = (wp == currentTargetWaypoint)
                 val wpColor = if (isTarget) Color(0xFFFF3333) else Color(0xFF38BDF8)
@@ -10313,21 +10272,19 @@ fun MapScreen(
                 }
             }
 
-            // Screen-space breadcrumb culling: Guarantees breadcrumbs are rendered
-            // in both Map View and rotated Leg View regardless of coordinate offset
+            // 5. Draw Breadcrumbs Trail
             val renderBreadcrumbs = mutableListOf<Breadcrumb>()
             val offsetsList = mutableListOf<Offset>()
             var lastPx = -9999f
             var lastPy = -9999f
 
             for (bc in validBreadcrumbs) {
-                val offset = toCanvasOffset(bc.location.x, bc.location.y)
-                if (offset.x < minPx || offset.x > maxPx || offset.y < minPy || offset.y > maxPy) {
-                    continue
-                }
+                val offset = camera.toScreenOffset(bc.location.x, bc.location.y)
+                if (!camera.isScreenVisible(offset)) continue
+
                 val dx = offset.x - lastPx
                 val dy = offset.y - lastPy
-                if (dx * dx + dy * dy >= 4.0f) { // 2px threshold downsampling
+                if (dx * dx + dy * dy >= 4.0f) {
                     renderBreadcrumbs.add(bc)
                     offsetsList.add(offset)
                     lastPx = offset.x
@@ -10335,7 +10292,6 @@ fun MapScreen(
                 }
             }
 
-            // Draw Breadcrumbs
             if (breadcrumbConfig.showBreadcrumbs && renderBreadcrumbs.isNotEmpty()) {
                 val totalCount = renderBreadcrumbs.size.toFloat()
                 val speedRange = (maxSpeed - minSpeed).toFloat().coerceAtLeast(0.001f)
@@ -10368,10 +10324,8 @@ fun MapScreen(
                     }
 
                     val alpha = if (breadcrumbConfig.fadeWithAge) (0.2f + 0.8f * (i / totalCount)) else 1.0f
-                    val finalColor = color.copy(alpha = color.alpha * alpha)
-
                     drawLine(
-                        color = finalColor,
+                        color = color.copy(alpha = color.alpha * alpha),
                         start = p1,
                         end = p2,
                         strokeWidth = lineStroke
@@ -10397,7 +10351,7 @@ fun MapScreen(
                     val finalColor = color.copy(alpha = color.alpha * alphaMultiplier)
 
                     if (breadcrumbConfig.showAccuracyCircles && bc.ekfState != null) {
-                        val accRadiusPx = (sqrt(bc.ekfState.position.variance) * currentScale).toFloat().coerceIn(4f, 80f)
+                        val accRadiusPx = (sqrt(bc.ekfState.position.variance) * camera.currentScale).toFloat().coerceIn(4f, 80f)
                         drawCircle(
                             color = finalColor.copy(alpha = 0.35f * alphaMultiplier),
                             radius = accRadiusPx,
@@ -10414,13 +10368,11 @@ fun MapScreen(
                 }
             }
 
-            // Draw Stationary Rest Stops
+            // 6. Draw Stationary Rest Stops
             if (breadcrumbConfig.showStationaryStops && mergedStationaryStops.isNotEmpty()) {
                 for (stop in mergedStationaryStops) {
-                    val stopCenter = toCanvasOffset(stop.x, stop.y)
-                    if (stopCenter.x < minPx || stopCenter.x > maxPx || stopCenter.y < minPy || stopCenter.y > maxPy) {
-                        continue
-                    }
+                    val stopCenter = camera.toScreenOffset(stop.x, stop.y)
+                    if (!camera.isScreenVisible(stopCenter)) continue
 
                     val durationMin = stop.durationSec / 60
                     val durationSecRem = stop.durationSec % 60
@@ -10439,15 +10391,10 @@ fun MapScreen(
                     )
 
                     val timeText = if (durationMin > 0) "${durationMin}m ${durationSecRem}s" else "${durationSecRem}s"
-                    //val labelText = "Stopped $timeText"
-                    val labelText = "$timeText"
+                    val labelText = "Stopped $timeText"
                     val textResult = textMeasurer.measure(
                         text = labelText,
-                        style = TextStyle(
-                            color = Color(0xFFFFD700),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        style = TextStyle(color = Color(0xFFFFD700), fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     )
 
                     val labelX = stopCenter.x - textResult.size.width / 2f
@@ -10456,24 +10403,17 @@ fun MapScreen(
                     drawRect(
                         color = Color.Black.copy(alpha = 0.65f),
                         topLeft = Offset(labelX - 4f, labelY - 2f),
-                        size = Size(
-                            textResult.size.width + 8f,
-                            textResult.size.height + 4f
-                        )
+                        size = Size(textResult.size.width + 8f, textResult.size.height + 4f)
                     )
-
-                    drawText(
-                        textLayoutResult = textResult,
-                        topLeft = Offset(labelX, labelY)
-                    )
+                    drawText(textResult, topLeft = Offset(labelX, labelY))
                 }
             }
 
-            // Draw current active EKF position indicator
+            // 7. Draw Hiker Position, Uncertainty Halo & Heading Wedge
             if (activeEkfState.isInitializedWithGps) {
                 val activePos = activeEkfState.position.value
-                val currentCenter = toCanvasOffset(activePos.x, activePos.y)
-                val currentRadiusPx = if (isLegView) 12f else (sqrt(activeEkfState.position.variance) * currentScale).toFloat().coerceIn(6f, 60f)
+                val currentCenter = camera.toScreenOffset(activePos.x, activePos.y)
+                val currentRadiusPx = if (isLegView) 12f else (sqrt(activeEkfState.position.variance) * camera.currentScale).toFloat().coerceIn(6f, 60f)
 
                 drawCircle(
                     color = Color(0xFFFFD700).copy(alpha = 0.25f),
@@ -10505,10 +10445,7 @@ fun MapScreen(
                     lineTo(rightX, rightY)
                     close()
                 }
-                drawPath(
-                    path = wedgePath,
-                    color = Color(0xFFFFD700).copy(alpha = 0.3f)
-                )
+                drawPath(wedgePath, color = Color(0xFFFFD700).copy(alpha = 0.3f))
 
                 val arrowTipX = currentCenter.x + (arrowLengthPx * sin(effectiveBearing)).toFloat()
                 val arrowTipY = currentCenter.y - (arrowLengthPx * cos(effectiveBearing)).toFloat()
@@ -10519,20 +10456,15 @@ fun MapScreen(
                     end = Offset(arrowTipX, arrowTipY),
                     strokeWidth = 5f
                 )
-
-                drawCircle(
-                    color = Color(0xFFFFD700),
-                    radius = 6f,
-                    center = currentCenter
-                )
+                drawCircle(color = Color(0xFFFFD700), radius = 6f, center = currentCenter)
             }
 
-            // Draw direct line from current hiker position to target waypoint
+            // 8. Draw Line to Target Waypoint
             val activeTarget = currentTargetWaypoint ?: activeLeg?.target ?: route?.legs?.firstOrNull()?.target
             if (activeEkfState.isInitializedWithGps && activeTarget != null) {
                 val activePos = activeEkfState.position.value
-                val hikerOffset = toCanvasOffset(activePos.x, activePos.y)
-                val targetOffset = toCanvasOffset(activeTarget.x, activeTarget.y)
+                val hikerOffset = camera.toScreenOffset(activePos.x, activePos.y)
+                val targetOffset = camera.toScreenOffset(activeTarget.x, activeTarget.y)
 
                 drawLine(
                     color = Color(0xFFFFB300),
@@ -10543,29 +10475,18 @@ fun MapScreen(
                 )
             }
 
-            // Zoom Indicator Gauge
-            if (currentScale > 0.0) {
-                val minGaugeZoom = 10.0f
-                val maxTileZoom = 17.0f
-                val maxOverzoom = 20.0f
-
-                val continuousZoom = (kotlin.math.log2(93113.0 * currentScale)).toFloat()
-
+            // 9. Zoom Gauge & Scale Bar
+            if (camera.currentScale > 0.0) {
+                val continuousZoom = (kotlin.math.log2(93113.0 * camera.currentScale)).toFloat()
                 val gaugeHeightPx = 110f
-                val gaugeBottomY = heightPx - 58.dp.toPx()
+                val gaugeBottomY = size.height - 58.dp.toPx()
                 val gaugeTopY = gaugeBottomY - gaugeHeightPx
-                val gaugeX = widthPx - 10.dp.toPx()
+                val gaugeX = size.width - 10.dp.toPx()
 
                 fun zoomToGaugeY(z: Float): Float {
-                    val clamped = z.coerceIn(minGaugeZoom, maxOverzoom)
-                    val fraction = (clamped - minGaugeZoom) / (maxOverzoom - minGaugeZoom)
-                    return gaugeBottomY - fraction * gaugeHeightPx
+                    val clamped = z.coerceIn(10f, 20f)
+                    return gaugeBottomY - ((clamped - 10f) / 10f) * gaugeHeightPx
                 }
-
-                val y10 = zoomToGaugeY(10f)
-                val y17 = zoomToGaugeY(17f)
-                val y20 = zoomToGaugeY(20f)
-                val yCurrent = zoomToGaugeY(continuousZoom)
 
                 drawRoundRect(
                     color = Color(0xCC0F172A),
@@ -10574,150 +10495,85 @@ fun MapScreen(
                     cornerRadius = CornerRadius(6f, 6f)
                 )
 
+                // Fixed: Explicit parameter names used for drawLine
                 drawLine(
                     color = Color(0xFF38BDF8),
-                    start = Offset(gaugeX, y10),
-                    end = Offset(gaugeX, y17),
+                    start = Offset(gaugeX, zoomToGaugeY(10f)),
+                    end = Offset(gaugeX, zoomToGaugeY(17f)),
                     strokeWidth = 2.5f
                 )
-
                 drawLine(
                     color = Color(0xFFFBBF24),
-                    start = Offset(gaugeX, y17),
-                    end = Offset(gaugeX, y20),
+                    start = Offset(gaugeX, zoomToGaugeY(17f)),
+                    end = Offset(gaugeX, zoomToGaugeY(20f)),
                     strokeWidth = 2.5f,
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 3f), 0f)
                 )
 
-                drawLine(
-                    color = Color(0xFF94A3B8),
-                    start = Offset(gaugeX - 6f, y10),
-                    end = Offset(gaugeX, y10),
-                    strokeWidth = 2.0f
-                )
-                val text10 = textMeasurer.measure(
-                    text = "10",
-                    style = TextStyle(
-                        color = Color(0xFF94A3B8),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                )
-                drawText(
-                    textLayoutResult = text10,
-                    topLeft = Offset(gaugeX - 8f - text10.size.width, y10 - text10.size.height / 2f)
-                )
-
-                drawLine(
-                    color = Color(0xFF38BDF8),
-                    start = Offset(gaugeX - 6f, y17),
-                    end = Offset(gaugeX, y17),
-                    strokeWidth = 2.0f
-                )
-                val text17 = textMeasurer.measure(
-                    text = "17",
-                    style = TextStyle(
-                        color = Color(0xFF38BDF8),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                )
-                drawText(
-                    textLayoutResult = text17,
-                    topLeft = Offset(gaugeX - 8f - text17.size.width, y17 - text17.size.height / 2f)
-                )
-
                 val arrowPath = Path().apply {
-                    moveTo(gaugeX + 3f, yCurrent)
-                    lineTo(gaugeX + 9f, yCurrent - 4.5f)
-                    lineTo(gaugeX + 9f, yCurrent + 4.5f)
+                    val yC = zoomToGaugeY(continuousZoom)
+                    moveTo(gaugeX + 3f, yC)
+                    lineTo(gaugeX + 9f, yC - 4.5f)
+                    lineTo(gaugeX + 9f, yC + 4.5f)
                     close()
                 }
                 drawPath(arrowPath, color = Color(0xFFFBBF24))
 
-                // Map Scale Bar (Lower Left)
-                if (currentScale > 0.0) {
-                    val screenWidthMeters = widthPx / currentScale
-                    val targetMeters = screenWidthMeters / 5.0
+                // Scale bar
+                val screenWidthMeters = size.width / camera.currentScale
+                val targetMeters = screenWidthMeters / 5.0
+                val powerK = kotlin.math.ceil(kotlin.math.log10(screenWidthMeters / 5.0)).toInt()
+                val minorGridMeters = 10.0.pow(powerK) / 10.0
+                val chosenMeters = listOf(1.0 * minorGridMeters, 5.0 * minorGridMeters, 10.0 * minorGridMeters)
+                    .minByOrNull { kotlin.math.abs(it - targetMeters) } ?: (5.0 * minorGridMeters)
 
-                    val powerK = kotlin.math.ceil(kotlin.math.log10(screenWidthMeters / 5.0)).toInt()
-                    val majorGridMeters = 10.0.pow(powerK)
-                    val minorGridMeters = majorGridMeters / 10.0
-
-                    val candidate1 = 1.0 * minorGridMeters
-                    val candidate5 = 5.0 * minorGridMeters
-                    val candidate10 = 10.0 * minorGridMeters
-
-                    val chosenMeters = listOf(candidate1, candidate5, candidate10)
-                        .minByOrNull { kotlin.math.abs(it - targetMeters) } ?: candidate5
-
-                    val barWidthPx = (chosenMeters * currentScale).toFloat()
-
-                    val scaleText = if (chosenMeters >= 1000.0) {
-                        val km = chosenMeters / 1000.0
-                        if (km % 1.0 == 0.0) "${km.toInt()} km" else String.format(Locale.US, "%.1f km", km)
-                    } else {
-                        "${chosenMeters.toInt()} m"
-                    }
-
-                    val scaleLeftX = 14.dp.toPx()
-                    val scaleRightX = scaleLeftX + barWidthPx
-                    val scaleBaselineY = heightPx - 46.dp.toPx()
-
-                    val scaleTextResult = textMeasurer.measure(
-                        text = scaleText,
-                        style = TextStyle(
-                            color = Color.White,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    )
-
-                    val bgPadding = 6.dp.toPx()
-                    val bgTop = scaleBaselineY - scaleTextResult.size.height - 4f
-                    val bgHeight = scaleTextResult.size.height + 12.dp.toPx()
-                    drawRoundRect(
-                        color = Color(0xCC0F172A),
-                        topLeft = Offset(scaleLeftX - bgPadding, bgTop - 2f),
-                        size = Size(barWidthPx + bgPadding * 2f, bgHeight),
-                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                    )
-
-                    val textX = scaleLeftX + (barWidthPx - scaleTextResult.size.width) / 2f
-                    val textY = scaleBaselineY - scaleTextResult.size.height - 2f
-                    drawText(
-                        textLayoutResult = scaleTextResult,
-                        topLeft = Offset(textX, textY)
-                    )
-
-                    drawLine(
-                        color = Color.White,
-                        start = Offset(scaleLeftX, scaleBaselineY),
-                        end = Offset(scaleRightX, scaleBaselineY),
-                        strokeWidth = 2.0f
-                    )
-
-                    drawLine(
-                        color = Color.White,
-                        start = Offset(scaleLeftX, scaleBaselineY - 4.dp.toPx()),
-                        end = Offset(scaleLeftX, scaleBaselineY + 4.dp.toPx()),
-                        strokeWidth = 2.0f
-                    )
-
-                    drawLine(
-                        color = Color.White,
-                        start = Offset(scaleRightX, scaleBaselineY - 4.dp.toPx()),
-                        end = Offset(scaleRightX, scaleBaselineY + 4.dp.toPx()),
-                        strokeWidth = 2.0f
-                    )
+                val barWidthPx = (chosenMeters * camera.currentScale).toFloat()
+                val scaleText = if (chosenMeters >= 1000.0) {
+                    val km = chosenMeters / 1000.0
+                    if (km % 1.0 == 0.0) "${km.toInt()} km" else String.format(Locale.US, "%.1f km", km)
+                } else {
+                    "${chosenMeters.toInt()} m"
                 }
+
+                val scaleLeftX = 14.dp.toPx()
+                val scaleRightX = scaleLeftX + barWidthPx
+                val scaleBaselineY = size.height - 46.dp.toPx()
+
+                val scaleTextResult = textMeasurer.measure(
+                    text = scaleText,
+                    style = TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                )
+
+                val bgPadding = 6.dp.toPx()
+                drawRoundRect(
+                    color = Color(0xCC0F172A),
+                    topLeft = Offset(scaleLeftX - bgPadding, scaleBaselineY - scaleTextResult.size.height - 6f),
+                    size = Size(barWidthPx + bgPadding * 2f, scaleTextResult.size.height + 12.dp.toPx()),
+                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                )
+                drawText(scaleTextResult, topLeft = Offset(scaleLeftX + (barWidthPx - scaleTextResult.size.width) / 2f, scaleBaselineY - scaleTextResult.size.height - 2f))
+                drawLine(
+                    color = Color.White,
+                    start = Offset(scaleLeftX, scaleBaselineY),
+                    end = Offset(scaleRightX, scaleBaselineY),
+                    strokeWidth = 2.0f
+                )
+                drawLine(
+                    color = Color.White,
+                    start = Offset(scaleLeftX, scaleBaselineY - 4.dp.toPx()),
+                    end = Offset(scaleLeftX, scaleBaselineY + 4.dp.toPx()),
+                    strokeWidth = 2.0f
+                )
+                drawLine(
+                    color = Color.White,
+                    start = Offset(scaleRightX, scaleBaselineY - 4.dp.toPx()),
+                    end = Offset(scaleRightX, scaleBaselineY + 4.dp.toPx()),
+                    strokeWidth = 2.0f
+                )
             }
         }
 
-        // --- FLOATING COMPASS ROSE (Toggles between North-Up and Leg View) ---
+        // Floating Compass Button
         val legBearing = if (activeLeg != null) activeLeg.start.bearingTo(activeLeg.target) else null
         CompassRoseButton(
             isLegView = isLegView,
@@ -10801,9 +10657,7 @@ fun MapScreen(
                         panOffset = Offset.Zero
                     },
                     shape = RoundedCornerShape(6.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
-                    )
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f))
                 ) {
                     Text("Fit All", style = MaterialTheme.typography.labelSmall)
                 }
@@ -10881,10 +10735,6 @@ fun MapScreen(
     }
 }
 
-/**
- * Floating Compass Rose Button.
- * Tapping toggles between North-Up and Leg View (Heads-Up).
- */
 @Composable
 private fun CompassRoseButton(
     isLegView: Boolean,
@@ -10986,18 +10836,6 @@ private fun CompassRoseButton(
                     .padding(bottom = 3.dp)
             )
         }
-    }
-}
-
-private fun formatGridLabel(coordMeters: Int, power: Int): String {
-    val localMeters = (coordMeters % 100000).let { if (it < 0) it + 100000 else it }
-    return when (power) {
-        0 -> String.format(Locale.US, "%05d", localMeters)
-        1 -> String.format(Locale.US, "%04d", localMeters / 10)
-        2 -> String.format(Locale.US, "%03d", localMeters / 100)
-        3 -> String.format(Locale.US, "%02d", (localMeters / 1000) % 100)
-        4 -> String.format(Locale.US, "%d0", (localMeters / 10000) % 10)
-        else -> String.format(Locale.US, "%d", coordMeters / 1000)
     }
 }
 
@@ -11236,6 +11074,29 @@ private fun AudioSettingsTab(
     onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // --- Navigation Presets (1-Tap Selection) ---
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Navigation & Terrain Profile", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Text("Choose a preset tuned for your terrain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                NavigationPreset.entries.forEach { preset ->
+                    if (preset == NavigationPreset.CUSTOM && hikeConfig.selectedPreset != NavigationPreset.CUSTOM) return@forEach
+                    FilterChip(
+                        selected = hikeConfig.selectedPreset == preset,
+                        onClick = { onUpdateHikeConfig { it.applyPreset(preset) } },
+                        label = { Text(preset.displayName.substringBefore(" /"), fontSize = 11.sp) }
+                    )
+                }
+            }
+            Text(hikeConfig.selectedPreset.description, style = MaterialTheme.typography.labelSmall, color = Color(0xFF38BDF8), fontSize = 10.5.sp)
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -11272,7 +11133,13 @@ private fun AudioSettingsTab(
             onValueChange = {
                 minAngleText = it
                 it.toDoubleOrNull()?.let { newAngle ->
-                    onUpdateHikeConfig { cfg -> cfg.copy(offCourseMinAngleDeg = newAngle, offCourseHeadingDevDeg = newAngle) }
+                    onUpdateHikeConfig { cfg ->
+                        cfg.copy(
+                            offCourseMinAngleDeg = newAngle,
+                            offCourseHeadingDevDeg = newAngle,
+                            selectedPreset = NavigationPreset.CUSTOM
+                        )
+                    }
                 }
             },
             singleLine = true,
@@ -11286,7 +11153,13 @@ private fun AudioSettingsTab(
             onValueChange = {
                 maxCooldownText = it
                 it.toLongOrNull()?.let { newSec ->
-                    onUpdateHikeConfig { cfg -> cfg.copy(offCourseMaxCooldownSec = newSec, steadyCoolOffSec = newSec) }
+                    onUpdateHikeConfig { cfg ->
+                        cfg.copy(
+                            offCourseMaxCooldownSec = newSec,
+                            steadyCoolOffSec = newSec,
+                            selectedPreset = NavigationPreset.CUSTOM
+                        )
+                    }
                 }
             },
             singleLine = true,
@@ -11300,7 +11173,12 @@ private fun AudioSettingsTab(
             onValueChange = {
                 severeAngleText = it
                 it.toDoubleOrNull()?.let { newAngle ->
-                    onUpdateHikeConfig { cfg -> cfg.copy(offCourseSevereAngleDeg = newAngle) }
+                    onUpdateHikeConfig { cfg ->
+                        cfg.copy(
+                            offCourseSevereAngleDeg = newAngle,
+                            selectedPreset = NavigationPreset.CUSTOM
+                        )
+                    }
                 }
             },
             singleLine = true,
@@ -11314,7 +11192,13 @@ private fun AudioSettingsTab(
             onValueChange = {
                 minCooldownText = it
                 it.toLongOrNull()?.let { newSec ->
-                    onUpdateHikeConfig { cfg -> cfg.copy(offCourseMinCooldownSec = newSec, driftCoolOffSec = newSec) }
+                    onUpdateHikeConfig { cfg ->
+                        cfg.copy(
+                            offCourseMinCooldownSec = newSec,
+                            driftCoolOffSec = newSec,
+                            selectedPreset = NavigationPreset.CUSTOM
+                        )
+                    }
                 }
             },
             singleLine = true,

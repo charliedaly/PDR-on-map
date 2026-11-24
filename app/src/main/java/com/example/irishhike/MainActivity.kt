@@ -19,18 +19,20 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -40,18 +42,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
 import com.example.irishhike.repository.HikeRepository
 import com.example.irishhike.ui.ControlPanel
-import com.example.irishhike.ui.HikeViewModel
 import com.example.irishhike.ui.HikeNavigationPanel
+import com.example.irishhike.ui.HikeViewModel
 import com.example.irishhike.ui.MapScreen
 import com.example.irishhike.ui.NavigationMessagePanel
 import com.example.irishhike.ui.RouteEditorScreen
@@ -90,9 +90,6 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     onLoadRouteUri = { uri ->
                         viewModel.loadRouteFromUri(this, uri)
-                    },
-                    onLoadSampleRoute = {
-                        viewModel.loadSampleRoute()
                     },
                     onLoadTelemetryTrackUri = { uri ->
                         viewModel.loadTelemetryTrackFromUri(this, uri)
@@ -194,7 +191,6 @@ class MainActivity : ComponentActivity() {
 fun MainDiagnosticScreen(
     viewModel: HikeViewModel,
     onLoadRouteUri: (Uri) -> Unit,
-    onLoadSampleRoute: () -> Unit,
     onLoadTelemetryTrackUri: (Uri) -> Unit,
     onRequestPermissionsAndStart: () -> Unit,
     onStopTracking: () -> Unit
@@ -222,6 +218,7 @@ fun MainDiagnosticScreen(
     val context = LocalContext.current
     var showRouteEditor by remember { mutableStateOf(false) }
     var showSaveBreadcrumbsDialog by remember { mutableStateOf(false) }
+    var showMainMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(navigationMessages) {
         if (navigationMessages.any { it.text.contains("Hike completed", ignoreCase = true) }) {
@@ -231,7 +228,7 @@ fun MainDiagnosticScreen(
         }
     }
 
-    val filePickerLauncher = rememberLauncherForActivityResult(
+    val routePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         uri?.let { onLoadRouteUri(it) }
@@ -247,7 +244,7 @@ fun MainDiagnosticScreen(
         RouteEditorScreen(
             initialRoute = activeRoute,
             onSaveRoute = { _, newRoute ->
-                viewModel.saveEditedRoute(activeRoute?.name ?: "Edited Route", newRoute)
+                viewModel.saveEditedRoute(context, activeRoute?.name ?: "Edited Route", newRoute)
             },
             onBack = {
                 showRouteEditor = false
@@ -261,7 +258,7 @@ fun MainDiagnosticScreen(
                         Column {
                             if (activeRoute == null) {
                                 Text(
-                                    text = "PDR & 6-State EKF Diagnostic",
+                                    text = "Irish Hike Navigation",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -271,7 +268,8 @@ fun MainDiagnosticScreen(
                                 Text(
                                     text = route.name,
                                     style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
                                 )
                                 Text(
                                     text = "${route.numLegs} Legs • %.2f km".format(lengthKm),
@@ -281,28 +279,36 @@ fun MainDiagnosticScreen(
                             }
                         }
                     },
-                    actions = {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (activeRoute == null) {
-                                OutlinedButton(
-                                    onClick = onLoadSampleRoute,
-                                    modifier = Modifier.padding(end = 2.dp)
-                                ) {
-                                    Text("Sample", style = MaterialTheme.typography.labelSmall)
-                                }
+                    navigationIcon = {
+                        Box {
+                            IconButton(onClick = { showMainMenu = true }) {
+                                Text("≡", fontSize = 28.sp, fontWeight = FontWeight.Bold)
                             }
-                            Button(
-                                onClick = { filePickerLauncher.launch("*/*") },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primary
-                                )
+                            DropdownMenu(
+                                expanded = showMainMenu,
+                                onDismissRequest = { showMainMenu = false }
                             ) {
-                                Text(
-                                    if (activeRoute == null) "Load Route" else "Load New",
-                                    style = MaterialTheme.typography.labelMedium
+                                DropdownMenuItem(
+                                    text = { Text("Load Route (CSV / GPX)") },
+                                    onClick = {
+                                        showMainMenu = false
+                                        routePickerLauncher.launch("*/*")
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Create Route") },
+                                    onClick = {
+                                        showMainMenu = false
+                                        viewModel.startNewRouteCreation()
+                                        showRouteEditor = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Load Track (Playback)") },
+                                    onClick = {
+                                        showMainMenu = false
+                                        trackPickerLauncher.launch("*/*")
+                                    }
                                 )
                             }
                         }
@@ -343,6 +349,17 @@ fun MainDiagnosticScreen(
                     route = activeRoute,
                     breadcrumbs = breadcrumbs,
                     activeEkfState = ekfState,
+                    isTracking = isTracking,
+                    onToggleTracking = {
+                        if (isTracking) {
+                            onStopTracking()
+                            if (breadcrumbs.isNotEmpty()) {
+                                showSaveBreadcrumbsDialog = true
+                            }
+                        } else {
+                            onRequestPermissionsAndStart()
+                        }
+                    },
                     currentTargetWaypoint = currentTargetWaypoint,
                     mapConfig = mapConfig,
                     breadcrumbConfig = breadcrumbConfig,
@@ -360,32 +377,22 @@ fun MainDiagnosticScreen(
                         .weight(1f)
                 )
 
-                ControlPanel(
-                    isTracking = isTracking,
-                    onToggleTracking = {
-                        if (isTracking) {
-                            onStopTracking()
-                            if (breadcrumbs.isNotEmpty()) {
-                                showSaveBreadcrumbsDialog = true
-                            }
-                        } else {
-                            onRequestPermissionsAndStart()
-                        }
-                    },
-                    onLoadTrack = { trackPickerLauncher.launch("*/*") },
-                    hasLoadedTrack = playbackEvents.isNotEmpty(),
-                    isPlaybackPlaying = isPlaybackPlaying,
-                    isPlaybackPaused = isPlaybackPaused,
-                    playbackSpeed = playbackSpeed,
-                    playbackCurrentIndex = playbackProgress.currentIndex,
-                    playbackTotalEvents = playbackProgress.totalEvents,
-                    onPlayPlayback = { viewModel.startPlayback() },
-                    onPausePlayback = { viewModel.pausePlayback() },
-                    onStopPlayback = { viewModel.stopPlayback() },
-                    onStepBackPlayback = { viewModel.stepBackPlayback() },
-                    onStepForwardPlayback = { viewModel.stepForwardPlayback() },
-                    onSpeedSelected = { speed -> viewModel.setPlaybackSpeed(speed) }
-                )
+                // Bottom control panel ONLY appears while a track is loaded for playback
+                if (playbackEvents.isNotEmpty()) {
+                    ControlPanel(
+                        isPlaybackPlaying = isPlaybackPlaying,
+                        isPlaybackPaused = isPlaybackPaused,
+                        playbackSpeed = playbackSpeed,
+                        playbackCurrentIndex = playbackProgress.currentIndex,
+                        playbackTotalEvents = playbackProgress.totalEvents,
+                        onPlayPlayback = { viewModel.startPlayback() },
+                        onPausePlayback = { viewModel.pausePlayback() },
+                        onStopPlayback = { viewModel.stopPlayback() },
+                        onStepBackPlayback = { viewModel.stepBackPlayback() },
+                        onStepForwardPlayback = { viewModel.stepForwardPlayback() },
+                        onSpeedSelected = { speed -> viewModel.setPlaybackSpeed(speed) }
+                    )
+                }
             }
         }
 

@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.hardware.SensorManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -72,6 +74,18 @@ class PdrTrackingService : Service() {
     private var breadcrumbIdSeq = 1L
     private var activeGpsIntervalMs = 1000L
 
+    private val audioDeviceCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                checkHeadsetAndManageAudioStream()
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                checkHeadsetAndManageAudioStream()
+            }
+        }
+    } else null
+
     override fun onCreate() {
         super.onCreate()
         ekfEngine = PdrEkfEngine()
@@ -91,7 +105,6 @@ class PdrTrackingService : Service() {
             }
         }
 
-        // Connect Barometer altitude updates
         stepDetector.onAltitudeChanged = { altitudeMeters, _ ->
             ekfEngine.onAltitudeUpdate(altitudeMeters)
         }
@@ -103,6 +116,51 @@ class PdrTrackingService : Service() {
 
         initMediaSession()
         observeConfigurationChanges()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            audioManager?.registerAudioDeviceCallback(audioDeviceCallback, null)
+        }
+    }
+
+    private fun isHeadsetConnected(): Boolean {
+        val am = audioManager ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            return devices.any { device ->
+                when (device.type) {
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    AudioDeviceInfo.TYPE_USB_HEADSET,
+                    AudioDeviceInfo.TYPE_BLE_HEADSET -> true
+                    else -> false
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            return am.isWiredHeadsetOn || am.isBluetoothA2dpOn || am.isBluetoothScoOn
+        }
+    }
+
+    @Synchronized
+    private fun checkHeadsetAndManageAudioStream() {
+        if (!HikeRepository.isTracking.value) {
+            stopSilentAudioStream()
+            return
+        }
+
+        if (isHeadsetConnected()) {
+            if (!isSilentAudioRunning) {
+                requestHeadsetAudioFocus()
+                startSilentAudioStream()
+            }
+        } else {
+            if (isSilentAudioRunning) {
+                stopSilentAudioStream()
+                abandonHeadsetAudioFocus()
+            }
+        }
     }
 
     private fun initMediaSession() {
@@ -325,9 +383,8 @@ class PdrTrackingService : Service() {
 
         wakeLock?.acquire()
 
-        requestHeadsetAudioFocus()
-        startSilentAudioStream()
         mediaSession?.isActive = true
+        checkHeadsetAndManageAudioStream()
 
         gpsHandlerThread = HandlerThread("GpsLocationThread").apply { start() }
 
@@ -424,14 +481,21 @@ class PdrTrackingService : Service() {
             ekfEngine.onGpsHeadingUpdate(Math.toRadians(location.bearing.toDouble()))
         }
 
-        // Calibrate barometric baseline with accurate 3D GPS fixes (accuracy <= 6m)
         if (location.hasAltitude() && location.accuracy <= 6.0f) {
             val gpsAlt = location.altitude.toFloat()
-            // Invert hypsometric formula to calibrate sea-level pressure baseline
             val p0 = SensorManager.PRESSURE_STANDARD_ATMOSPHERE * (1.0f - (gpsAlt / 44330.0f)).pow(-5.255f)
             if (p0 in 940f..1060f) {
                 stepDetector.seaLevelPressureHpa = p0
             }
+        }
+
+        val effectiveAltitude = if (location.hasAltitude()) {
+            location.altitude
+        } else {
+            ekfEngine.getEkfState().altitudeMeters
+        }
+        if (effectiveAltitude > 0.0) {
+            ekfEngine.onAltitudeUpdate(effectiveAltitude, nowMs)
         }
 
         val ekfState = ekfEngine.onGpsFix(
@@ -449,6 +513,7 @@ class PdrTrackingService : Service() {
                 accuracyMeters = location.accuracy,
                 activeIntervalMs = activeGpsIntervalMs,
                 timestampMs = ekfState.timestampMs,
+                altitudeMeters = effectiveAltitude,
                 recordedEkfState = ekfState
             )
         }
@@ -457,7 +522,7 @@ class PdrTrackingService : Service() {
         serviceScope.launch {
             val gpsBreadcrumb = Breadcrumb(
                 id = breadcrumbIdSeq++,
-                location = Location(ekfState.position.value.x, ekfState.position.value.y, ekfState.altitudeMeters),
+                location = Location(ekfState.position.value.x, ekfState.position.value.y, effectiveAltitude),
                 timestampMs = ekfState.timestampMs,
                 isGpsFix = true,
                 ekfState = ekfState
@@ -535,6 +600,9 @@ class PdrTrackingService : Service() {
     override fun onDestroy() {
         stopSilentAudioStream()
         mediaSession?.release()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback)
+        }
         super.onDestroy()
     }
 

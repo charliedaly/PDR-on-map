@@ -5,15 +5,16 @@ import com.example.irishhike.model.Breadcrumb
 import com.example.irishhike.model.Route
 
 internal class ViewportTracker {
-    var minX = 0.0
-    var maxX = 100.0
-    var minY = 0.0
-    var maxY = 100.0
+    // Default to the full extent of Ireland in Irish National Grid (TM65)
+    var minX = 20000.0
+    var maxX = 360000.0
+    var minY = 20000.0
+    var maxY = 450000.0
 
     private var lastObservedSize = 0
 
     fun updateAll(route: Route?, breadcrumbs: List<Breadcrumb>, activeEkfState: EkfState) {
-        if (breadcrumbs.size == lastObservedSize && route == null) return
+        if (breadcrumbs.size == lastObservedSize && route == null && !activeEkfState.isInitializedWithGps) return
         lastObservedSize = breadcrumbs.size
 
         var minXVal = Double.MAX_VALUE
@@ -57,7 +58,11 @@ internal class ViewportTracker {
         }
 
         if (!hasPoints) {
-            minXVal = 0.0; maxXVal = 100.0; minYVal = 0.0; maxYVal = 100.0
+            // Full island of Ireland bounds
+            minXVal = 20000.0
+            maxXVal = 360000.0
+            minYVal = 20000.0
+            maxYVal = 450000.0
         }
 
         val spanX = (maxXVal - minXVal).coerceAtLeast(1000.0)

@@ -2,10 +2,11 @@ package com.example.irishhike.util
 
 import android.content.Context
 import android.util.Log
+import com.example.irishhike.data.Vector2D
+import com.example.irishhike.model.Location
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.*
-import com.example.irishhike.model.Location
 
 // --- Internal Data Classes & Maps ---
 
@@ -136,7 +137,6 @@ private object IrishGridConverter {
     }
 
     private fun getBestOffsetInternal(letter: Char, localEasting: Double, localNorthing: Double): GridOffset {
-        // Offset tables disabled for pure mathematical baseline transformation
         return GridOffset(0.0, 0.0)
     }
 
@@ -173,49 +173,34 @@ private object IrishGridConverter {
         return FullCoordinates(baseE + localE, baseN + localN)
     }
 
-    // -------------------------------------------------------------------------
-    // EPSG:1641 / EPSG:1753 Standard 7-Parameter Helmert Transformation
-    // TM65 (Ireland 1965 / IRL75) <-> WGS84 / ETRS89
-    // Position Vector (Bursa-Wolf) convention
-    // -------------------------------------------------------------------------
-    private const val HELMERT_DX = 482.530           // Translation X (meters)
-    private const val HELMERT_DY = -130.596          // Translation Y (meters)
-    private const val HELMERT_DZ = 564.557           // Translation Z (meters)
-    private const val HELMERT_S  = 8.15e-6           // Scale difference (+8.15 ppm)
+    private const val HELMERT_DX = 482.530
+    private const val HELMERT_DY = -130.596
+    private const val HELMERT_DZ = 564.557
+    private const val HELMERT_S  = 8.15e-6
 
-    // Rotations in arcseconds converted to radians:
-    // rx = -1.042", ry = -0.214", rz = -0.631"
     private val HELMERT_RX = Math.toRadians(-1.042 / 3600.0)
     private val HELMERT_RY = Math.toRadians(-0.214 / 3600.0)
     private val HELMERT_RZ = Math.toRadians(-0.631 / 3600.0)
 
-    /**
-     * Converts WGS84 Latitude/Longitude to Ireland 1965 (IRL75) Latitude/Longitude
-     * using the inverse 7-parameter Position Vector Helmert transformation.
-     */
     private fun wgs84ToIrl75Internal(latLon: LatLon): LatLon {
         val lat1 = Math.toRadians(latLon.latitude)
         val lon1 = Math.toRadians(latLon.longitude)
 
-        // 1. Geodetic (WGS84) to Geocentric Cartesian (X, Y, Z)
         val eSq1 = (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_A * WGS84_A)
         val nu1 = WGS84_A / sqrt(1.0 - eSq1 * sin(lat1) * sin(lat1))
         val x1 = nu1 * cos(lat1) * cos(lon1)
         val y1 = nu1 * cos(lat1) * sin(lon1)
         val z1 = nu1 * (1.0 - eSq1) * sin(lat1)
 
-        // 2. Inverse Position Vector Helmert: X_irl = (1 - s) * R^T * (X_wgs - T)
         val x0 = x1 - HELMERT_DX
         val y0 = y1 - HELMERT_DY
         val z0 = z1 - HELMERT_DZ
         val scale = 1.0 - HELMERT_S
 
-        // Multiply by R^T (transposed rotation matrix)
         val x2 = scale * (x0 + HELMERT_RZ * y0 - HELMERT_RY * z0)
         val y2 = scale * (-HELMERT_RZ * x0 + y0 + HELMERT_RX * z0)
         val z2 = scale * (HELMERT_RY * x0 - HELMERT_RX * y0 + z0)
 
-        // 3. Geocentric Cartesian to Geodetic on Airy 1830 Modified Ellipsoid
         val eSq2 = (A * A - B * B) / (A * A)
         val p = sqrt(x2 * x2 + y2 * y2)
         var lat2 = atan2(z2, p * (1.0 - eSq2))
@@ -229,30 +214,22 @@ private object IrishGridConverter {
         return LatLon(Math.toDegrees(lat2), Math.toDegrees(lon2))
     }
 
-    /**
-     * Converts Ireland 1965 (IRL75) Latitude/Longitude to WGS84 Latitude/Longitude
-     * using the forward 7-parameter Position Vector Helmert transformation.
-     */
     private fun irl75ToWgs84Internal(latLon: LatLon): LatLon {
         val lat1 = Math.toRadians(latLon.latitude)
         val lon1 = Math.toRadians(latLon.longitude)
 
-        // 1. Geodetic (Airy 1830 Modified) to Geocentric Cartesian (X, Y, Z)
         val eSq1 = (A * A - B * B) / (A * A)
         val nu1 = A / sqrt(1.0 - eSq1 * sin(lat1) * sin(lat1))
         val x1 = nu1 * cos(lat1) * cos(lon1)
         val y1 = nu1 * cos(lat1) * sin(lon1)
         val z1 = nu1 * (1.0 - eSq1) * sin(lat1)
 
-        // 2. Forward Position Vector Helmert: X_wgs = T + (1 + s) * R * X_irl
         val scale = 1.0 + HELMERT_S
 
-        // Multiply by R (standard rotation matrix) and add translation
         val x2 = HELMERT_DX + scale * (x1 - HELMERT_RZ * y1 + HELMERT_RY * z1)
         val y2 = HELMERT_DY + scale * (HELMERT_RZ * x1 + y1 - HELMERT_RX * z1)
         val z2 = HELMERT_DZ + scale * (-HELMERT_RY * x1 + HELMERT_RX * y1 + z1)
 
-        // 3. Geocentric Cartesian to Geodetic on WGS84 Ellipsoid
         val eSq2 = (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_A * WGS84_A)
         val p = sqrt(x2 * x2 + y2 * y2)
         var lat2 = atan2(z2, p * (1.0 - eSq2))
@@ -266,10 +243,6 @@ private object IrishGridConverter {
         return LatLon(Math.toDegrees(lat2), Math.toDegrees(lon2))
     }
 
-    /**
-     * Computes the meridional arc distance from the projection origin latitude (phi0)
-     * to the given latitude (phi), scaled by central meridian scale factor F0.
-     */
     private fun computeMeridionalArc(latRad: Double, phi0Rad: Double, b: Double, n: Double): Double {
         val n2 = n * n
         val n3 = n2 * n
@@ -284,13 +257,6 @@ private object IrishGridConverter {
         return b * F0 * (ma - mb + mc - md)
     }
 
-    /**
-     * Projects Ireland 1965 (IRL75 / TM65) Latitude/Longitude onto the
-     * Irish National Grid (Transverse Mercator on Airy 1830 Modified Ellipsoid).
-     *
-     * Returns an IrishGridReference with 100km grid square letter and
-     * local Easting/Northing in meters (0.0 to 99999.9m).
-     */
     private fun projectToGridInternal(latLon: LatLon): IrishGridReference {
         val phi = Math.toRadians(latLon.latitude)
         val lam = Math.toRadians(latLon.longitude)
@@ -307,20 +273,17 @@ private object IrishGridConverter {
         val tanPhi2 = tanPhi * tanPhi
         val tanPhi4 = tanPhi2 * tanPhi2
 
-        // nu: radius of curvature in prime vertical, scaled by F0
         val nu = A * F0 / sqrt(1.0 - e2 * sinPhi * sinPhi)
-        // rho: radius of curvature in meridian, scaled by F0
         val rho = A * F0 * (1.0 - e2) / (1.0 - e2 * sinPhi * sinPhi).pow(1.5)
         val eta2 = (nu / rho) - 1.0
 
-        val p = lam - lam0 // delta longitude in radians
+        val p = lam - lam0
         val p2 = p * p
         val p3 = p2 * p
         val p4 = p3 * p
         val p5 = p4 * p
         val p6 = p5 * p
 
-        // --- Easting Calculation ---
         val term1 = nu * cosPhi * p
         val term2 = (nu / 6.0) * cosPhi3 * (nu / rho - tanPhi2) * p3
         val term3 = (nu / 120.0) * cosPhi5 * (
@@ -329,7 +292,6 @@ private object IrishGridConverter {
 
         val eastingTotal = E0 + term1 + term2 + term3
 
-        // --- Northing Calculation ---
         val m = computeMeridionalArc(phi, phi0, B, n)
         val nTerm2 = (nu / 2.0) * sinPhi * cosPhi * p2
         val nTerm3 = (nu / 24.0) * sinPhi * cosPhi3 * (
@@ -341,7 +303,6 @@ private object IrishGridConverter {
 
         val northingTotal = N0 + m + nTerm2 + nTerm3 + nTerm4
 
-        // --- Map into 100km Irish Grid Letter & Local Coordinates ---
         val col = (eastingTotal / 100000.0).toInt().coerceIn(0, 4)
         val row = (4 - (northingTotal / 100000.0).toInt()).coerceIn(0, 4)
 
@@ -355,17 +316,12 @@ private object IrishGridConverter {
         )
     }
 
-    /**
-     * Converts Irish National Grid full metric coordinates (unadjustedX, unadjustedY)
-     * back into Ireland 1965 (IRL75) LatLon.
-     */
     private fun inverseProjectToLatLonInternal(x: Double, y: Double): LatLon {
         val phi0 = Math.toRadians(LAT0)
         val lam0 = Math.toRadians(LON0)
         val e2 = (A * A - B * B) / (A * A)
         val n = (A - B) / (A + B)
 
-        // Iterate to find the foot-point latitude (phiPrime)
         var phiPrime = phi0 + (y - N0) / (A * F0)
         while (true) {
             val m = computeMeridionalArc(phiPrime, phi0, B, n)
@@ -393,7 +349,6 @@ private object IrishGridConverter {
 
         val secPhi = 1.0 / cosPhi
 
-        // Latitude terms
         val vii = tanPhi / (2.0 * rhoPrime * nuPrime)
         val viii = (tanPhi / (24.0 * rhoPrime * nuPrime.pow(3))) * (
                 5.0 + 3.0 * tanPhi2 + etaSqPrime - 9.0 * tanPhi2 * etaSqPrime
@@ -403,7 +358,6 @@ private object IrishGridConverter {
                 )
         val lat = phiPrime - vii * xRel2 + viii * xRel4 - ix * xRel6
 
-        // Longitude terms
         val xXi = secPhi / nuPrime
         val xXii = (secPhi / (6.0 * nuPrime.pow(3))) * (nuPrime / rhoPrime + 2.0 * tanPhi2)
         val xXiiA = (secPhi / (120.0 * nuPrime.pow(5))) * (
@@ -415,14 +369,10 @@ private object IrishGridConverter {
     }
 }
 
-// --- Public CoordinateUtils Object exposing 4 Location-based methods ---
+// --- Public CoordinateUtils Object ---
 
 object CoordinateUtils {
 
-    /**
-     * Converts WGS84 latitude and longitude into Irish National Grid metric Location (x, y, altitude).
-     * Uses 100km subgrid local Easting and Northing (0.0 to 99999.9m) for Alphanumeric Irish Grid compatibility.
-     */
     fun latLonToMetric(lat: Double, lon: Double): Location {
         val gridRef = IrishGridConverter.Wgs84ToIrishGrid(LatLon(lat, lon))
         val baseOffset = gridLetterMap[gridRef.letter] ?: Pair(0.0, 0.0)
@@ -434,38 +384,46 @@ object CoordinateUtils {
     }
 
     /**
-     * Converts Irish National Grid metric Location (x, y) into WGS84 latitude and longitude Pair(lat, lon).
+     * Converts Irish National Grid metric coordinates (x, y) into WGS84 latitude and longitude Pair(lat, lon).
      */
-    fun metricToLatLon(location: Location): Pair<Double, Double> {
-        val col = (location.x / 100000.0).toInt().coerceIn(0, 4)
-        val row = (4 - (location.y / 100000.0).toInt()).coerceIn(0, 4)
+    fun metricToLatLon(x: Double, y: Double): Pair<Double, Double> {
+        val col = (x / 100000.0).toInt().coerceIn(0, 4)
+        val row = (4 - (y / 100000.0).toInt()).coerceIn(0, 4)
         val letter = gridLetters[row][col]
 
-        val localE = (location.x % 100000.0).let { if (it < 0) it + 100000.0 else it }
-        val localN = (location.y % 100000.0).let { if (it < 0) it + 100000.0 else it }
+        val localE = (x % 100000.0).let { if (it < 0) it + 100000.0 else it }
+        val localN = (y % 100000.0).let { if (it < 0) it + 100000.0 else it }
 
         val letterDefault = letterCorrectionMap[letter] ?: GridOffset(0.0, 0.0)
         val roughUnadjustedE = (localE - letterDefault.eastingOffset).coerceIn(0.0, 99999.0)
         val roughUnadjustedN = (localN - letterDefault.northingOffset).coerceIn(0.0, 99999.0)
 
         val correction = IrishGridConverter.getBestOffsetPublic(letter, roughUnadjustedE, roughUnadjustedN)
-        val unadjustedX = location.x - correction.eastingOffset
-        val unadjustedY = location.y - correction.northingOffset
+        val unadjustedX = x - correction.eastingOffset
+        val unadjustedY = y - correction.northingOffset
 
         val latLon = IrishGridConverter.metricXYToWgs84(unadjustedX, unadjustedY)
         return Pair(latLon.latitude, latLon.longitude)
     }
 
     /**
-     * Computes metric Euclidean distance in meters between two Location objects.
+     * Overload: Converts Vector2D metric coordinates into WGS84 (lat, lon).
      */
+    fun metricToLatLon(vector: Vector2D): Pair<Double, Double> {
+        return metricToLatLon(vector.x, vector.y)
+    }
+
+    /**
+     * Overload: Converts Location metric coordinates into WGS84 (lat, lon).
+     */
+    fun metricToLatLon(location: Location): Pair<Double, Double> {
+        return metricToLatLon(location.x, location.y)
+    }
+
     fun getDistance(loc1: Location, loc2: Location): Double {
         return hypot(loc2.x - loc1.x, loc2.y - loc1.y)
     }
 
-    /**
-     * Computes grid bearing in degrees (0.0 to 360.0, clockwise from Grid North) from loc1 to loc2.
-     */
     fun getBearing(loc1: Location, loc2: Location): Double {
         val dx = loc2.x - loc1.x
         val dy = loc2.y - loc1.y
@@ -475,8 +433,6 @@ object CoordinateUtils {
         }
         return angle
     }
-
-    // --- Private Internal Utility Helpers ---
 
     private fun parseGridReferenceInternal(ref: String): Location {
         val cleaned = ref.trim().uppercase()
