@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.irishhike.data.EkfState
@@ -31,7 +33,7 @@ fun HikeNavigationPanel(
     currentLegIndex: Int,
     onPrevLeg: () -> Unit,
     onNextLeg: () -> Unit,
-    onEditRoute: () -> Unit,
+    onOpenWaypointView: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val totalLegs = activeRoute?.legs?.size ?: 0
@@ -39,7 +41,9 @@ fun HikeNavigationPanel(
     val canGoNext = activeLeg?.next != null || (currentLegIndex < totalLegs - 1 && totalLegs > 0)
 
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 76.dp, max = 80.dp),
         shape = RoundedCornerShape(8.dp),
         color = Color(0xFF1E293B),
         tonalElevation = 2.dp
@@ -47,10 +51,10 @@ fun HikeNavigationPanel(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.Center
         ) {
-            // Line 1: Leg number + navigation buttons
+            // Line 1: Leg number + Prev / Next / Waypoint View List button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -64,18 +68,18 @@ fun HikeNavigationPanel(
                 )
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
                         onClick = onPrevLeg,
                         enabled = canGoPrev,
-                        modifier = Modifier.size(28.dp)
+                        modifier = Modifier.size(26.dp)
                     ) {
                         Text(
                             text = "◀",
                             color = if (canGoPrev) Color.White else Color.Gray,
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -83,31 +87,32 @@ fun HikeNavigationPanel(
                     IconButton(
                         onClick = onNextLeg,
                         enabled = canGoNext,
-                        modifier = Modifier.size(28.dp)
+                        modifier = Modifier.size(26.dp)
                     ) {
                         Text(
                             text = "▶",
                             color = if (canGoNext) Color.White else Color.Gray,
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
 
+                    // List Icon (Opens Waypoint View Screen)
                     IconButton(
-                        onClick = onEditRoute,
-                        modifier = Modifier.size(28.dp)
+                        onClick = onOpenWaypointView,
+                        modifier = Modifier.size(26.dp)
                     ) {
                         Text(
-                            text = "✎",
-                            color = Color(0xFFFFB300),
-                            fontSize = 15.sp,
+                            text = "☰",
+                            color = Color(0xFF38BDF8),
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
             }
 
-            // Line 2: Start waypoint -> bearing & distance -> Target waypoint (+ climb remaining)
+            // Line 2: Start waypoint -> bearing & distance -> Target waypoint
             val startName = activeLeg?.start?.name?.ifBlank { "Start" } ?: "Start"
             val targetName = activeLeg?.target?.name?.ifBlank { "Target" } ?: "Target"
             val legBearing = if (activeLeg != null) activeLeg.start.bearingTo(activeLeg.target) else 0.0
@@ -118,8 +123,8 @@ fun HikeNavigationPanel(
             val climbRemaining = if (targetAlt > 0.0 && currentAlt > 0.0) (targetAlt - currentAlt).toInt() else null
 
             val climbText = when {
-                climbRemaining != null && climbRemaining > 5 -> " • ▲ ${climbRemaining}m climb"
-                climbRemaining != null && climbRemaining < -15 -> " • ▼ ${-climbRemaining}m descent"
+                climbRemaining != null && climbRemaining > 5 -> " • ▲ ${climbRemaining}m"
+                climbRemaining != null && climbRemaining < -15 -> " • ▼ ${-climbRemaining}m"
                 else -> ""
             }
 
@@ -127,17 +132,19 @@ fun HikeNavigationPanel(
                 text = "$startName ➔ %03.0f° • %.0fm$climbText ➔ $targetName".format(Locale.US, legBearing, legLength),
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFF9FB3C8),
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
 
-            // Line 3: Hiker current coordinates, bearing, distance to target, speed & altitude
+            // Line 3: Hiker status line: (--- ---) when no GPS fix, never wraps
             val hikerLoc = activeEkfState.position.value
             val gridRefStr = if (activeEkfState.isInitializedWithGps) {
                 val easting6 = ((hikerLoc.x.toInt() % 100000) / 100).coerceIn(0, 999)
                 val northing6 = ((hikerLoc.y.toInt() % 100000) / 100).coerceIn(0, 999)
-                String.format(Locale.of("en", "IE"), "%03d %03d", easting6, northing6)
+                String.format(Locale.US, "%03d %03d", easting6, northing6)
             } else {
-                "Acquiring GPS..."
+                "--- ---"
             }
 
             val hikerBearingDeg = Math.toDegrees(activeEkfState.bearingRad.value)
@@ -156,7 +163,9 @@ fun HikeNavigationPanel(
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFF00E5FF),
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

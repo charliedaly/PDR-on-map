@@ -344,4 +344,8 @@ class HikeViewModel : ViewModel() {
     fun initTts(context: Context) {
         HikeRepository.initTts(context)
     }
+
+    fun resetAllSettings(context: Context) {
+        HikeRepository.resetAllSettings(context)
+    }
 }

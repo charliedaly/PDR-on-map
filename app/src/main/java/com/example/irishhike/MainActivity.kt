@@ -41,6 +41,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -56,7 +57,12 @@ import com.example.irishhike.ui.MapScreen
 import com.example.irishhike.ui.NavigationMessagePanel
 import com.example.irishhike.ui.RouteEditorScreen
 import com.example.irishhike.ui.TelemetryDashboard
+import com.example.irishhike.ui.WaypointViewScreen
 import com.example.irishhike.ui.theme.PDRWithEKFTestTheme
+import com.example.irishhike.util.RouteReportExporter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -216,7 +222,9 @@ fun MainDiagnosticScreen(
     val playbackEvents by viewModel.playbackEvents.collectAsState()
 
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var showRouteEditor by remember { mutableStateOf(false) }
+    var showWaypointView by remember { mutableStateOf(false) }
     var showSaveBreadcrumbsDialog by remember { mutableStateOf(false) }
     var showMainMenu by remember { mutableStateOf(false) }
 
@@ -240,11 +248,39 @@ fun MainDiagnosticScreen(
         uri?.let { onLoadTelemetryTrackUri(it) }
     }
 
-    if (showRouteEditor) {
+    if (showWaypointView) {
+        WaypointViewScreen(
+            route = activeRoute,
+            currentLegIndex = currentLegIndex,
+            activeLeg = activeLeg,
+            hikeConfig = hikeConfig,
+            waypointArrivalTimes = waypointArrivalTimes,
+            onEditRoute = {
+                showWaypointView = false
+                showRouteEditor = true
+            },
+            onExportPdf = {
+                activeRoute?.let { route ->
+                    coroutineScope.launch(Dispatchers.IO) {
+                        val pdfFile = RouteReportExporter.exportRouteCardPdf(context, route, hikeConfig)
+                        withContext(Dispatchers.Main) {
+                            if (pdfFile != null) {
+                                Toast.makeText(context, "Saved Route Card to:\n${pdfFile.name}", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(context, "Failed exporting PDF", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+            },
+            onBack = { showWaypointView = false }
+        )
+    } else if (showRouteEditor) {
         RouteEditorScreen(
             initialRoute = activeRoute,
+            mapConfig = mapConfig,
             onSaveRoute = { _, newRoute ->
-                viewModel.saveEditedRoute(context, activeRoute?.name ?: "Edited Route", newRoute)
+                viewModel.saveEditedRoute(context, activeRoute?.name ?: "Edited Route", route = newRoute)
             },
             onBack = {
                 showRouteEditor = false
@@ -334,7 +370,7 @@ fun MainDiagnosticScreen(
                     currentLegIndex = currentLegIndex,
                     onPrevLeg = { viewModel.goToPreviousLeg() },
                     onNextLeg = { viewModel.goToNextLeg() },
-                    onEditRoute = { showRouteEditor = true }
+                    onOpenWaypointView = { showWaypointView = true }
                 )
 
                 if (mapConfig.showTelemetryViewport) {
@@ -350,6 +386,7 @@ fun MainDiagnosticScreen(
                     breadcrumbs = breadcrumbs,
                     activeEkfState = ekfState,
                     isTracking = isTracking,
+                    isPlaybackActive = (isPlaybackPlaying || isPlaybackPaused),
                     onToggleTracking = {
                         if (isTracking) {
                             onStopTracking()
@@ -370,6 +407,10 @@ fun MainDiagnosticScreen(
                     onUpdateMapConfig = { viewModel.updateMapConfig(it) },
                     onUpdateBreadcrumbConfig = { viewModel.updateBreadcrumbConfig(it) },
                     onUpdateHikeConfig = { viewModel.updateHikeConfig(it) },
+                    onResetDefaults = {
+                        viewModel.resetAllSettings(context)
+                        Toast.makeText(context, "Settings reset to defaults", Toast.LENGTH_SHORT).show()
+                    },
                     onIntervalSelected = { intervalMs -> viewModel.setGpsPollingInterval(context, intervalMs) },
                     onLoadTelemetryTrack = { trackPickerLauncher.launch("*/*") },
                     modifier = Modifier
@@ -377,7 +418,6 @@ fun MainDiagnosticScreen(
                         .weight(1f)
                 )
 
-                // Bottom control panel ONLY appears while a track is loaded for playback
                 if (playbackEvents.isNotEmpty()) {
                     ControlPanel(
                         isPlaybackPlaying = isPlaybackPlaying,
@@ -390,7 +430,25 @@ fun MainDiagnosticScreen(
                         onStopPlayback = { viewModel.stopPlayback() },
                         onStepBackPlayback = { viewModel.stepBackPlayback() },
                         onStepForwardPlayback = { viewModel.stepForwardPlayback() },
-                        onSpeedSelected = { speed -> viewModel.setPlaybackSpeed(speed) }
+                        onSpeedSelected = { speed -> viewModel.setPlaybackSpeed(speed) },
+                        onExportTrackImage = {
+                            coroutineScope.launch(Dispatchers.IO) {
+                                val file = RouteReportExporter.exportTrackImage(
+                                    context = context,
+                                    route = activeRoute,
+                                    breadcrumbs = breadcrumbs,
+                                    mapConfig = mapConfig,
+                                    breadcrumbConfig = breadcrumbConfig
+                                )
+                                withContext(Dispatchers.Main) {
+                                    if (file != null) {
+                                        Toast.makeText(context, "Saved Track Map Image to:\n${file.name}", Toast.LENGTH_LONG).show()
+                                    } else {
+                                        Toast.makeText(context, "Failed exporting track image", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        }
                     )
                 }
             }

@@ -15,6 +15,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,6 +39,7 @@ fun ControlPanel(
     onStepBackPlayback: () -> Unit,
     onStepForwardPlayback: () -> Unit,
     onSpeedSelected: (Double) -> Unit,
+    onExportTrackImage: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val speedOptions = listOf(
@@ -63,7 +65,7 @@ fun ControlPanel(
                 .fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Line 1: Event progress on left, scrollable speed chips on right
+            // Line 1: Progress, speed chips, and optional track image export
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -77,30 +79,44 @@ fun ControlPanel(
                 )
 
                 Row(
-                    modifier = Modifier
-                        .padding(start = 8.dp)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = "Speed:",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 11.sp
-                    )
-                    speedOptions.forEach { (speed, label) ->
-                        FilterChip(
-                            selected = playbackSpeed == speed,
-                            onClick = { onSpeedSelected(speed) },
-                            label = { Text(label, style = MaterialTheme.typography.labelSmall, fontSize = 11.sp) },
-                            modifier = Modifier.defaultMinSize(minHeight = 28.dp)
+                    if (onExportTrackImage != null) {
+                        IconButton(
+                            onClick = onExportTrackImage,
+                            modifier = Modifier.padding(end = 4.dp)
+                        ) {
+                            Text("📷", fontSize = 14.sp)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .padding(start = 2.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Speed:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 11.sp
                         )
+                        speedOptions.forEach { (speed, label) ->
+                            FilterChip(
+                                selected = playbackSpeed == speed,
+                                onClick = { onSpeedSelected(speed) },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall, fontSize = 11.sp) },
+                                modifier = Modifier.defaultMinSize(minHeight = 28.dp)
+                            )
+                        }
                     }
                 }
             }
 
-            // Line 2: Playback transport buttons (fixed single line)
+            // Line 2: Playback transport buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

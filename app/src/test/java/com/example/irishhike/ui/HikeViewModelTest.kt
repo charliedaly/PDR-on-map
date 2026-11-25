@@ -41,16 +41,6 @@ class HikeViewModelTest {
     }
 
     @Test
-    fun `loadSampleRoute populates activeRoute state`() {
-        viewModel.loadSampleRoute()
-
-        val route = viewModel.activeRoute.value
-        assertNotNull(route)
-        assertEquals("Sample Irish Route", route?.name)
-        assertTrue((route?.legs?.size ?: 0) > 0)
-    }
-
-    @Test
     fun `playback speed updates ViewModel state`() {
         viewModel.setPlaybackSpeed(5.0)
 

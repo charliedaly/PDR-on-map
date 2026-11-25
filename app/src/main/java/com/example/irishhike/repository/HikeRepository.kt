@@ -375,4 +375,11 @@ object HikeRepository {
     fun getBreadcrumbHistory(): List<Breadcrumb> {
         return breadcrumbHistory.toList()
     }
+
+    fun resetAllSettings(context: Context) {
+        appPreferences?.resetAllSettingsToDefaults()
+        _mapConfig.value = appPreferences?.loadMapConfig() ?: MapConfig()
+        _breadcrumbConfig.value = appPreferences?.loadBreadcrumbConfig() ?: BreadcrumbConfig()
+        _hikeConfig.value = appPreferences?.loadHikeConfig() ?: HikeConfig()
+    }
 }

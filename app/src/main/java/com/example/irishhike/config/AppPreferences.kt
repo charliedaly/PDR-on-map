@@ -12,9 +12,11 @@ class AppPreferences(context: Context) {
             .putBoolean("is_leg_view", config.isLegView)
             .putBoolean("show_1km_grid", config.show1kmGrid)
             .putBoolean("show_100m_grid", config.show100mGrid)
+            .putBoolean("show_waypoints", config.showWaypoints)
             .putBoolean("show_wp_names", config.showWaypointNames)
             .putBoolean("show_wp_heights", config.showWaypointHeights)
             .putBoolean("show_wp_times", config.showWaypointTimes)
+            .putBoolean("show_sundial", config.showSundial)
             .putLong("gps_interval_ms", config.gpsPollingIntervalMs)
             .putBoolean("show_telemetry", config.showTelemetryViewport)
             .putBoolean("show_osm_bg", config.showOsmBackground)
@@ -26,9 +28,11 @@ class AppPreferences(context: Context) {
             isLegView = prefs.getBoolean("is_leg_view", false),
             show1kmGrid = prefs.getBoolean("show_1km_grid", false),
             show100mGrid = prefs.getBoolean("show_100m_grid", false),
+            showWaypoints = prefs.getBoolean("show_waypoints", true),
             showWaypointNames = prefs.getBoolean("show_wp_names", true),
             showWaypointHeights = prefs.getBoolean("show_wp_heights", true),
             showWaypointTimes = prefs.getBoolean("show_wp_times", true),
+            showSundial = prefs.getBoolean("show_sundial", true),
             gpsPollingIntervalMs = prefs.getLong("gps_interval_ms", 1000L),
             showTelemetryViewport = prefs.getBoolean("show_telemetry", true),
             showOsmBackground = prefs.getBoolean("show_osm_bg", false)
@@ -45,6 +49,7 @@ class AppPreferences(context: Context) {
             .putLong("bc_stride_start_color", config.strideStartColor)
             .putLong("bc_stride_end_color", config.strideEndColor)
             .putBoolean("bc_fade_age", config.fadeWithAge)
+            .putFloat("bc_oldest_alpha", config.oldestBreadcrumbAlpha)
             .putBoolean("bc_show_accuracy", config.showAccuracyCircles)
             .putBoolean("bc_show_stationary", config.showStationaryStops)
             .apply()
@@ -68,6 +73,7 @@ class AppPreferences(context: Context) {
             strideStartColor = prefs.getLong("bc_stride_start_color", 0xFF00E5FF),
             strideEndColor = prefs.getLong("bc_stride_end_color", 0xFFFFD700),
             fadeWithAge = prefs.getBoolean("bc_fade_age", false),
+            oldestBreadcrumbAlpha = prefs.getFloat("bc_oldest_alpha", 0.25f),
             showAccuracyCircles = prefs.getBoolean("bc_show_accuracy", true),
             showStationaryStops = prefs.getBoolean("bc_show_stationary", true)
         )
@@ -85,6 +91,9 @@ class AppPreferences(context: Context) {
             .putFloat("offcourse_severe_angle", config.offCourseSevereAngleDeg.toFloat())
             .putLong("offcourse_min_cooldown", config.offCourseMinCooldownSec)
             .putString("selected_preset", config.selectedPreset.name)
+            .putFloat("pace_min_per_km", config.paceMinPerKm.toFloat())
+            .putFloat("ascent_min_per_10m", config.ascentMinPer10m.toFloat())
+            .putBoolean("save_telemetry_files", config.saveTelemetryFiles)
             .putFloat("speech_rate", config.speechRate)
             .putString("phone_mount", config.phoneMount.name)
             .apply()
@@ -115,18 +124,25 @@ class AppPreferences(context: Context) {
             showAudioMessages = prefs.getBoolean("show_audio_messages", false),
             arriveThresholdMeters = prefs.getFloat("arrive_threshold", 10.0f).toDouble(),
             approachThresholdMeters = prefs.getFloat("approach_threshold", 40.0f).toDouble(),
-            offCourseMinSpeedMps = prefs.getFloat("offcourse_min_speed", 0.6f).toDouble(),
+            offCourseMinSpeedMps = prefs.getFloat("offcourse_min_speed", 0.4f).toDouble(),
             offCourseMinAngleDeg = minAngle,
             offCourseMaxCooldownSec = maxCooldown,
             offCourseSevereAngleDeg = severeAngle,
             offCourseMinCooldownSec = minCooldown,
             selectedPreset = selectedPreset,
+            paceMinPerKm = prefs.getFloat("pace_min_per_km", 20.0f).toDouble(),
+            ascentMinPer10m = prefs.getFloat("ascent_min_per_10m", 1.0f).toDouble(),
+            saveTelemetryFiles = prefs.getBoolean("save_telemetry_files", true),
             offCourseHeadingDevDeg = minAngle,
             driftCoolOffSec = minCooldown,
             steadyCoolOffSec = maxCooldown,
             speechRate = prefs.getFloat("speech_rate", 1.0f),
             phoneMount = phoneMount
         )
+    }
+
+    fun resetAllSettingsToDefaults() {
+        prefs.edit().clear().apply()
     }
 
     fun saveLastRoute(routeName: String, csvContent: String, sourceUriStr: String? = null) {

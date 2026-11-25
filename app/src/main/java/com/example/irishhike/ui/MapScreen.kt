@@ -21,10 +21,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Button
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -122,6 +123,7 @@ fun MapScreen(
     onUpdateMapConfig: ((MapConfig) -> MapConfig) -> Unit = {},
     onUpdateBreadcrumbConfig: ((BreadcrumbConfig) -> BreadcrumbConfig) -> Unit = {},
     onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit = {},
+    onResetDefaults: () -> Unit = {},
     onIntervalSelected: (Long) -> Unit = {},
     onLoadTelemetryTrack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -137,7 +139,6 @@ fun MapScreen(
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
-    // Auto-frame route when loaded
     LaunchedEffect(route?.name) {
         zoomScale = 1f
         panOffset = Offset.Zero
@@ -317,12 +318,13 @@ fun MapScreen(
 
     val wpLayoutCache = remember(
         route,
+        mapConfig.showWaypoints,
         mapConfig.showWaypointNames,
         mapConfig.showWaypointHeights,
         mapConfig.showWaypointTimes,
         waypointArrivalTimes
     ) {
-        if (route == null) emptyMap<Waypoint, Pair<Pair<Float, Float>, androidx.compose.ui.text.TextLayoutResult>>()
+        if (route == null || !mapConfig.showWaypoints) emptyMap()
         else {
             val legMap = mutableMapOf<Waypoint, MutableList<Leg>>()
             route.legs.forEach { leg ->
@@ -385,17 +387,16 @@ fun MapScreen(
                     else -> ""
                 }
 
-                val textResult = textMeasurer.measure(
-                    text = fullText,
-                    style = TextStyle(
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold
+                if (fullText.isEmpty()) {
+                    null
+                } else {
+                    val textResult = textMeasurer.measure(
+                        text = fullText,
+                        style = TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     )
-                )
-
-                Pair(Pair(normalX, normalY), textResult)
-            }
+                    Pair(Pair(normalX, normalY), textResult)
+                }
+            }.filterValues { it != null }.mapValues { it.value!! }
         }
     }
 
@@ -468,21 +469,21 @@ fun MapScreen(
             }
 
             // 4. Draw Waypoint Markers & Labels
-            route?.waypoints?.forEach { wp ->
-                val center = camera.toScreenOffset(wp.x, wp.y)
-                if (!camera.isScreenVisible(center, 40f)) return@forEach
+            if (mapConfig.showWaypoints) {
+                route?.waypoints?.forEach { wp ->
+                    val center = camera.toScreenOffset(wp.x, wp.y)
+                    if (!camera.isScreenVisible(center, 40f)) return@forEach
 
-                val isTarget = (wp == currentTargetWaypoint)
-                val wpColor = if (isTarget) Color(0xFFFF3333) else Color(0xFF38BDF8)
-                val radiusPx = if (isTarget) 10f else 6f
+                    val isTarget = (wp == currentTargetWaypoint)
+                    val wpColor = if (isTarget) Color(0xFFFF3333) else Color(0xFF38BDF8)
+                    val radiusPx = if (isTarget) 10f else 6f
 
-                drawCircle(
-                    color = wpColor,
-                    radius = radiusPx * zoomScale.coerceIn(0.5f, 2.5f),
-                    center = center
-                )
+                    drawCircle(
+                        color = wpColor,
+                        radius = radiusPx * zoomScale.coerceIn(0.5f, 2.5f),
+                        center = center
+                    )
 
-                if (mapConfig.showWaypointNames || mapConfig.showWaypointHeights || mapConfig.showWaypointTimes) {
                     val cachedData = wpLayoutCache[wp]
                     if (cachedData != null) {
                         val normalX = cachedData.first.first
@@ -562,6 +563,7 @@ fun MapScreen(
 
                 val lineStroke = 1.0f * zoomScale.coerceIn(0.5f, 2f)
                 val baseDotRadius = breadcrumbConfig.dotDiameterPx * zoomScale.coerceIn(0.5f, 2.0f)
+                val minAlpha = breadcrumbConfig.oldestBreadcrumbAlpha.coerceIn(0.05f, 0.9f)
 
                 for (i in 1 until renderBreadcrumbs.size) {
                     val p1 = offsetsList[i - 1]
@@ -582,7 +584,10 @@ fun MapScreen(
                         }
                     }
 
-                    val alpha = if (breadcrumbConfig.fadeWithAge) (0.2f + 0.8f * (i / totalCount)) else 1.0f
+                    val alpha = if (breadcrumbConfig.fadeWithAge) {
+                        (minAlpha + (1.0f - minAlpha) * (i / totalCount)).coerceIn(0f, 1f)
+                    } else 1.0f
+
                     drawLine(
                         color = color.copy(alpha = color.alpha * alpha),
                         start = p1,
@@ -606,7 +611,9 @@ fun MapScreen(
                             lerp(strideColor1, strideColor2, t)
                         }
                     }
-                    val alphaMultiplier = if (breadcrumbConfig.fadeWithAge) (0.2f + 0.8f * (i / totalCount)) else 1.0f
+                    val alphaMultiplier = if (breadcrumbConfig.fadeWithAge) {
+                        (minAlpha + (1.0f - minAlpha) * (i / totalCount)).coerceIn(0f, 1f)
+                    } else 1.0f
                     val finalColor = color.copy(alpha = color.alpha * alphaMultiplier)
 
                     if (breadcrumbConfig.showAccuracyCircles && bc.ekfState != null) {
@@ -650,9 +657,8 @@ fun MapScreen(
                     )
 
                     val timeText = if (durationMin > 0) "${durationMin}m ${durationSecRem}s" else "${durationSecRem}s"
-                    val labelText = "Stopped $timeText"
                     val textResult = textMeasurer.measure(
-                        text = labelText,
+                        text = timeText,
                         style = TextStyle(color = Color(0xFFFFD700), fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     )
 
@@ -833,7 +839,7 @@ fun MapScreen(
 
         // --- UPPER LEFT CORNER: Compass Rose & Dynamic Sundial Widget ---
         val legBearing = if (activeLeg != null) activeLeg.start.bearingTo(activeLeg.target) else null
-        val showSunDial = (isTracking || isPlaybackActive) && activeEkfState.isInitializedWithGps
+        val showSunDial = mapConfig.showSundial && (isTracking || isPlaybackActive) && activeEkfState.isInitializedWithGps
 
         Row(
             modifier = Modifier
@@ -857,7 +863,6 @@ fun MapScreen(
             )
 
             if (showSunDial) {
-                // Convert metric coordinates to WGS84 for solar calculation
                 val (lat, lon) = CoordinateUtils.metricToLatLon(activeEkfState.position.value)
                 val sunPos = SunPositionUtils.calculateSunPosition(lat, lon, activeEkfState.timestampMs)
 
@@ -919,7 +924,7 @@ fun MapScreen(
             }
         }
 
-        // --- LOWER RIGHT CORNER: Red Tracking Button to the left of Rectangle Fit View ---
+        // --- LOWER RIGHT CORNER: Red Tracking Button & Rectangle Fit View ---
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -927,7 +932,6 @@ fun MapScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Obvious Red Tracking Button (To the left of Rectangle Fit View)
             Surface(
                 onClick = onToggleTracking,
                 shape = CircleShape,
@@ -938,12 +942,10 @@ fun MapScreen(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     if (isTracking) {
-                        // White square for Stop Recording
                         Canvas(modifier = Modifier.size(17.dp)) {
                             drawRect(color = Color.White)
                         }
                     } else {
-                        // White circle for Start Recording
                         Canvas(modifier = Modifier.size(19.dp)) {
                             drawCircle(color = Color.White)
                         }
@@ -951,7 +953,6 @@ fun MapScreen(
                 }
             }
 
-            // Rectangle Fit-View Button (Frame Icon)
             if (zoomScale != 1f || panOffset != Offset.Zero) {
                 Surface(
                     onClick = {
@@ -973,7 +974,6 @@ fun MapScreen(
                 }
             }
 
-            // Settings Gear
             IconButton(
                 onClick = { showSettingsDialog = true },
                 modifier = Modifier
@@ -987,7 +987,7 @@ fun MapScreen(
         // Settings Dialog
         if (showSettingsDialog) {
             var selectedTabIndex by remember { mutableIntStateOf(com.example.irishhike.repository.HikeRepository.loadSettingsTab()) }
-            val tabs = listOf("Map", "Breadcrumbs", "Audio", "Navigation", "Dev")
+            val tabs = listOf("Map", "Breadcrumbs", "Audio", "Navigation", "Advanced")
 
             AlertDialog(
                 onDismissRequest = { showSettingsDialog = false },
@@ -1021,7 +1021,7 @@ fun MapScreen(
                             .verticalScroll(rememberScrollState())
                     ) {
                         when (selectedTabIndex) {
-                            0 -> MapSettingsTab(mapConfig, onUpdateMapConfig, hikeConfig, onUpdateHikeConfig)
+                            0 -> MapSettingsTab(mapConfig, onUpdateMapConfig)
                             1 -> BreadcrumbsSettingsTab(breadcrumbConfig, onUpdateBreadcrumbConfig)
                             2 -> AudioSettingsTab(hikeConfig, onUpdateHikeConfig)
                             3 -> NavigationSettingsTab(
@@ -1030,7 +1030,13 @@ fun MapScreen(
                                 currentIntervalMs = mapConfig.gpsPollingIntervalMs,
                                 onIntervalSelected = onIntervalSelected
                             )
-                            4 -> DevSettingsTab(mapConfig, onUpdateMapConfig, onLoadTelemetryTrack)
+                            4 -> AdvancedSettingsTab(
+                                mapConfig = mapConfig,
+                                onUpdateMapConfig = onUpdateMapConfig,
+                                hikeConfig = hikeConfig,
+                                onUpdateHikeConfig = onUpdateHikeConfig,
+                                onResetDefaults = onResetDefaults
+                            )
                         }
                     }
                 },
@@ -1044,9 +1050,6 @@ fun MapScreen(
     }
 }
 
-/**
- * Sundial Widget showing sun bearing and cast shadow.
- */
 @Composable
 private fun SundialWidget(
     sunPosition: com.example.irishhike.util.SunPosition,
@@ -1070,7 +1073,6 @@ private fun SundialWidget(
                 val cy = size.height / 2f
                 val r = size.width / 2f - 4f
 
-                // In Leg View, rotate sun angle to match rotated screen
                 val effectiveSunAzimuth = if (isLegView && legBearingDeg != null) {
                     sunPosition.azimuthDeg - legBearingDeg
                 } else {
@@ -1080,12 +1082,9 @@ private fun SundialWidget(
                 val sunRad = Math.toRadians(effectiveSunAzimuth)
                 val shadowRad = Math.toRadians(effectiveSunAzimuth + 180.0)
 
-                // 1. Draw Dial face circle
                 drawCircle(color = Color(0xFF1E293B), radius = r, center = Offset(cx, cy))
 
                 if (sunPosition.isAboveHorizon) {
-                    // 2. Draw cast shadow extending away from the sun
-                    // Shadow length scales inversely with sun elevation (longer shadows when sun is low)
                     val shadowLength = (r * (1.0 - (sunPosition.elevationDeg / 90.0).coerceIn(0.2, 0.85))).toFloat()
                     val shadowX = cx + (shadowLength * sin(shadowRad)).toFloat()
                     val shadowY = cy - (shadowLength * cos(shadowRad)).toFloat()
@@ -1098,25 +1097,21 @@ private fun SundialWidget(
                         cap = androidx.compose.ui.graphics.StrokeCap.Round
                     )
 
-                    // 3. Draw Sun Indicator on perimeter
                     val sunX = cx + (r * sin(sunRad)).toFloat()
                     val sunY = cy - (r * cos(sunRad)).toFloat()
 
                     drawCircle(color = Color(0xFFFBBF24), radius = 4f, center = Offset(sunX, sunY))
                     drawCircle(color = Color(0xFFFEF08A), radius = 2f, center = Offset(sunX, sunY))
                 } else {
-                    // Sun is below horizon: Draw subtle night moon icon
                     val moonX = cx + (r * sin(sunRad)).toFloat()
                     val moonY = cy - (r * cos(sunRad)).toFloat()
                     drawCircle(color = Color(0xFF94A3B8), radius = 3f, center = Offset(moonX, moonY))
                 }
 
-                // Center gnomon pin
                 drawCircle(color = Color(0xFF94A3B8), radius = 3.5f, center = Offset(cx, cy))
                 drawCircle(color = Color.White, radius = 2f, center = Offset(cx, cy))
             }
 
-            // Elevation angle or status label
             val text = if (sunPosition.isAboveHorizon) {
                 "%.0f°".format(sunPosition.elevationDeg)
             } else {
@@ -1258,9 +1253,7 @@ private fun formatGridLabel(coordMeters: Int, power: Int): String {
 @Composable
 private fun MapSettingsTab(
     mapConfig: MapConfig,
-    onUpdateMapConfig: ((MapConfig) -> MapConfig) -> Unit,
-    hikeConfig: HikeConfig,
-    onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit
+    onUpdateMapConfig: ((MapConfig) -> MapConfig) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -1284,12 +1277,12 @@ private fun MapSettingsTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Audio Messages Panel", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text("Display spoken prompts text box above map", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Show Waypoints", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Display waypoint markers on the map", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Switch(
-                checked = hikeConfig.showAudioMessages,
-                onCheckedChange = { onUpdateHikeConfig { cfg -> cfg.copy(showAudioMessages = it) } }
+                checked = mapConfig.showWaypoints,
+                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypoints = it) } }
             )
         }
 
@@ -1335,6 +1328,21 @@ private fun MapSettingsTab(
             Switch(
                 checked = mapConfig.showWaypointTimes,
                 onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypointTimes = it) } }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Sun Dial Indicator", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Display solar azimuth & shadow widget during navigation", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = mapConfig.showSundial,
+                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showSundial = it) } }
             )
         }
 
@@ -1452,6 +1460,22 @@ private fun BreadcrumbsSettingsTab(
             )
         }
 
+        if (breadcrumbConfig.fadeWithAge) {
+            Column {
+                Text(
+                    "Oldest Breadcrumb Opacity: %.0f%%".format(breadcrumbConfig.oldestBreadcrumbAlpha * 100),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Slider(
+                    value = breadcrumbConfig.oldestBreadcrumbAlpha,
+                    onValueChange = { newAlpha -> onUpdateBreadcrumbConfig { cfg -> cfg.copy(oldestBreadcrumbAlpha = newAlpha) } },
+                    valueRange = 0.05f..0.80f,
+                    steps = 15
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1490,43 +1514,7 @@ private fun AudioSettingsTab(
     onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Navigation & Terrain Profile", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-            Text("Choose a preset tuned for your terrain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                NavigationPreset.entries.forEach { preset ->
-                    if (preset == NavigationPreset.CUSTOM && hikeConfig.selectedPreset != NavigationPreset.CUSTOM) return@forEach
-                    FilterChip(
-                        selected = hikeConfig.selectedPreset == preset,
-                        onClick = { onUpdateHikeConfig { it.applyPreset(preset) } },
-                        label = { Text(preset.displayName.substringBefore(" /"), fontSize = 11.sp) }
-                    )
-                }
-            }
-            Text(hikeConfig.selectedPreset.description, style = MaterialTheme.typography.labelSmall, color = Color(0xFF38BDF8), fontSize = 10.5.sp)
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Audio Messages Panel", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text("Display recent spoken prompts text box on main screen", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Switch(
-                checked = hikeConfig.showAudioMessages,
-                onCheckedChange = { onUpdateHikeConfig { cfg -> cfg.copy(showAudioMessages = it) } }
-            )
-        }
-
+        // Master switch is first
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1540,6 +1528,40 @@ private fun AudioSettingsTab(
                 checked = hikeConfig.audioEnabled,
                 onCheckedChange = { onUpdateHikeConfig { cfg -> cfg.copy(audioEnabled = it) } }
             )
+        }
+
+        // Vertically stacked presets so full descriptions fit without horizontal truncation
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Navigation & Terrain Profile", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Text("Choose a preset tuned for your terrain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                NavigationPreset.entries.forEach { preset ->
+                    if (preset == NavigationPreset.CUSTOM && hikeConfig.selectedPreset != NavigationPreset.CUSTOM) return@forEach
+                    FilterChip(
+                        selected = hikeConfig.selectedPreset == preset,
+                        onClick = { onUpdateHikeConfig { it.applyPreset(preset) } },
+                        label = {
+                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                Text(
+                                    text = preset.displayName,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = preset.description,
+                                    fontSize = 10.sp,
+                                    color = if (hikeConfig.selectedPreset == preset) Color.White.copy(alpha = 0.85f) else Color(0xFF94A3B8)
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
         }
 
         var minAngleText by remember(hikeConfig) { mutableStateOf("%.0f".format(hikeConfig.offCourseMinAngleDeg)) }
@@ -1641,6 +1663,34 @@ private fun NavigationSettingsTab(
     onIntervalSelected: (Long) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Route Timing & Naismith Rule", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+
+            var paceText by remember(hikeConfig.paceMinPerKm) { mutableStateOf("%.0f".format(hikeConfig.paceMinPerKm)) }
+            OutlinedTextField(
+                value = paceText,
+                onValueChange = {
+                    paceText = it
+                    it.toDoubleOrNull()?.let { v -> onUpdateHikeConfig { cfg -> cfg.copy(paceMinPerKm = v) } }
+                },
+                label = { Text("Walking Pace (minutes per km)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            var ascentText by remember(hikeConfig.ascentMinPer10m) { mutableStateOf("%.1f".format(hikeConfig.ascentMinPer10m)) }
+            OutlinedTextField(
+                value = ascentText,
+                onValueChange = {
+                    ascentText = it
+                    it.toDoubleOrNull()?.let { v -> onUpdateHikeConfig { cfg -> cfg.copy(ascentMinPer10m = v) } }
+                },
+                label = { Text("Ascent Penalty (minutes per 10m climb)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Phone Mount", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
             Text(
@@ -1684,28 +1734,52 @@ private fun NavigationSettingsTab(
 }
 
 @Composable
-private fun DevSettingsTab(
+private fun AdvancedSettingsTab(
     mapConfig: MapConfig,
     onUpdateMapConfig: ((MapConfig) -> MapConfig) -> Unit,
-    onLoadTelemetryTrack: (() -> Unit)?
+    hikeConfig: HikeConfig,
+    onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit,
+    onResetDefaults: () -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Telemetry Dashboard Viewport",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = "Display live EKF state telemetry dashboard",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("Save Telemetry Files (.csv)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Write sensor and EKF log files to storage on stop", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = hikeConfig.saveTelemetryFiles,
+                onCheckedChange = { onUpdateHikeConfig { cfg -> cfg.copy(saveTelemetryFiles = it) } }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Audio Messages Viewport", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Display recent spoken prompts panel on main screen", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = hikeConfig.showAudioMessages,
+                onCheckedChange = { onUpdateHikeConfig { cfg -> cfg.copy(showAudioMessages = it) } }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Telemetry Dashboard Viewport", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Display live EKF state telemetry dashboard", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Switch(
                 checked = mapConfig.showTelemetryViewport,
@@ -1713,13 +1787,14 @@ private fun DevSettingsTab(
             )
         }
 
-        if (onLoadTelemetryTrack != null) {
-            Button(
-                onClick = onLoadTelemetryTrack,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Load Recorded Telemetry Track (.csv)", style = MaterialTheme.typography.labelMedium)
-            }
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Button(
+            onClick = onResetDefaults,
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Reset All Settings to Default", color = Color.White, fontWeight = FontWeight.Bold)
         }
     }
 }

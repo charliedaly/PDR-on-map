@@ -1,0 +1,45 @@
+The project is nearly complete.
+
+Snag list 2026-11-25
+++++++++++++++++++++
+
+1. The start page has the map of ireland using topo tiles.
+	But
+		a) The South, West and North border of ireland is missing sections. This is quite important as contour of ireland would be quite recognisable to most users of the app and it would be a good identifier.
+		b) Strange things happen as you zoom into those border areas. Frequently, the wrong tiles are shown or the tiles are displayed incorrectly.
+		c) As you zoom into an area often tiles seem to be of different zoom levels.
+			This is OK when there is a route and you have downloaded more detailed files of the route location. You would expect the outer regions of the route to have different zoom levels but not for ireland.
+			It is possible that some non route areas have different zoom levels. I'm not sure how to fix that.
+			
+2. The sun marker doesn't make sense to me.
+	I think it should be that the white dot in the middle represents the hiker and the yellow dot represents the sun. So, it should start in the East and gradually throughout the day it should move towards the West. It presumably will be higher when in the South and that could be indicated by having a shorter distance to the hiker. Or maybe you have a better idea.
+	
+	While the sun is there, it might as well indicate when sunrise and sunset happen. On the west side of the circle, where the sun will be at sunset, a circle with the sunset time could be shown. (This would be useful for hikers. - Sunrise would not be as useful, but the day's sunrise could also be shown for completeness.)
+	
+3. Exporting the image of the waypoints should be on the waypoint list page - not on the route editing page. The route editing page should only be for editing a route.
+
+4. The waypoint list page would be better with just one line per waypoint. Which means that the description won't fit. Maybe click on a waypoint to see all the details of the waypoint. 
+
+5. The list page has the pdf export icon and the image export icon.
+	There should be consistency in the saving directories of these export items. The should always be saved in the same directory as the route file (csv or gpx) that gave rise to them.
+
+6. The route edit page should have no options on the bottom of the screen (Save and spreadsheet are already on the top of the screen. And there should be no export options anywhere on the edit page.
+
+7. The pdf route card should be even more condensed. The columns should not be much wider than required to hold the numeric values. The name column maybe wide enough to hold the longest of the names unless they are crazy long. The description field could go in the comment (just if it fits ... No need for wrapping).
+
+8. The disable telemetry save doesn't seem to work.
+
+9. The track image is good, but doesn't seem to follow the settings (breadcrumb and map). It would be good to be able to control gridlines and breadcrumb colour and to see the waypoint times etc.
+
+10. The breadcrumbs (and telemetry) (if they are saved) should be in the route directory in a breadcrumbs subdirectory. All the data about a route would be in route/ and all the info about a particular hike would be in route/breadcrumbs/
+
+11. In the image of the route, the waypoint names should be spaced so as to avoid overwriting other names if possible. (assuming that they are being printed - if they are not on in the settings, they won't be.)
+I can imagine that an algorithm would look something like this. Find the most crowded waypoints and process them first (the ones out in the stcks are easily handled). Place the most constrained. Then the next most constrained without overwriting anything and so on. Generally, they should be placed so they move away from the centre of activity. I.e. they could be placed on the outside of a loop rather than the inside. That means that names to the right of a circular loop will be to the right of the waypoint and those to the left will appear to the left. Those on top of the loop will be above the waypoint etc. By following these heuristices it should be possible to have names clearly associated with a waypoint without overwriting anything.
+
+12. If there is no route selected, then there should be no route viewport.
+
+13. In fact, it would be good if there was a clear status associated with the map. E.g. Route selected, hike started, editing, etc. This might make it easier to work out what should be on the screen at any one time.
+
+14. I'm not sure if it makes sense, but it would be nice to know which waypoint is being chased during a hike. Someone might change the current waypoint manually. This would be useful to know in the track. It might be awkward to do, but I will mention it anyway. It would mean either that a manual change would be stored with the breadcrumb, or that the current waypoint was being stored with a breadcrumb.
+
+15. When the sun dial indicator is om during tracking, it should show the sun as it was at the time that the breadcrumb was laid. So, it will move as the track progresses.
