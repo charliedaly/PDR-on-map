@@ -91,23 +91,30 @@ object OsmTileProjectionUtils {
         maxY: Double,
         zoom: Int = 10
     ): List<MetricTileCorners> {
-        val effectiveMinX = minX.coerceIn(0.0, 450000.0)
-        val effectiveMaxX = maxX.coerceIn(0.0, 450000.0)
-        val effectiveMinY = minY.coerceIn(0.0, 500000.0)
-        val effectiveMaxY = maxY.coerceIn(0.0, 500000.0)
+        val actualMinX = minOf(minX, maxX).coerceIn(0.0, 450000.0)
+        val actualMaxX = maxOf(minX, maxX).coerceIn(0.0, 450000.0)
+        val actualMinY = minOf(minY, maxY).coerceIn(-50000.0, 550000.0)
+        val actualMaxY = maxOf(minY, maxY).coerceIn(-50000.0, 550000.0)
 
-        val swLatLon = CoordinateUtils.metricToLatLon(Location(effectiveMinX, effectiveMinY))
-        val neLatLon = CoordinateUtils.metricToLatLon(Location(effectiveMaxX, effectiveMaxY))
+        val swLatLon = CoordinateUtils.metricToLatLon(Location(actualMinX, actualMinY))
+        val neLatLon = CoordinateUtils.metricToLatLon(Location(actualMaxX, actualMaxY))
+        val nwLatLon = CoordinateUtils.metricToLatLon(Location(actualMinX, actualMaxY))
+        val seLatLon = CoordinateUtils.metricToLatLon(Location(actualMaxX, actualMinY))
 
-        val minLat = minOf(swLatLon.first, neLatLon.first)
-        val maxLat = maxOf(swLatLon.first, neLatLon.first)
-        val minLon = minOf(swLatLon.second, neLatLon.second)
-        val maxLon = maxOf(swLatLon.second, neLatLon.second)
+        val minLat = minOf(swLatLon.first, neLatLon.first, nwLatLon.first, seLatLon.first)
+        val maxLat = maxOf(swLatLon.first, neLatLon.first, nwLatLon.first, seLatLon.first)
+        val minLon = minOf(swLatLon.second, neLatLon.second, nwLatLon.second, seLatLon.second)
+        val maxLon = maxOf(swLatLon.second, neLatLon.second, nwLatLon.second, seLatLon.second)
 
-        val minTileX = lonToTileX(minLon, zoom)
-        val maxTileX = lonToTileX(maxLon, zoom)
-        val minTileY = latToTileY(maxLat, zoom) // Higher latitude is smaller Y index
-        val maxTileY = latToTileY(minLat, zoom)
+        val rawMinTileX = lonToTileX(minLon, zoom)
+        val rawMaxTileX = lonToTileX(maxLon, zoom)
+        val minTileX = minOf(rawMinTileX, rawMaxTileX)
+        val maxTileX = maxOf(rawMinTileX, rawMaxTileX)
+
+        val rawMinTileY = latToTileY(maxLat, zoom) // Higher latitude is smaller Y index
+        val rawMaxTileY = latToTileY(minLat, zoom) // Lower latitude is larger Y index
+        val minTileY = minOf(rawMinTileY, rawMaxTileY)
+        val maxTileY = maxOf(rawMinTileY, rawMaxTileY)
 
         val tiles = LinkedHashSet<MetricTileCorners>()
         for (tx in minTileX..maxTileX) {

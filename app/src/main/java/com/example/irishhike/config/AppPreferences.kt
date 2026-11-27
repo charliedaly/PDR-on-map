@@ -20,6 +20,7 @@ class AppPreferences(context: Context) {
             .putLong("gps_interval_ms", config.gpsPollingIntervalMs)
             .putBoolean("show_telemetry", config.showTelemetryViewport)
             .putBoolean("show_osm_bg", config.showOsmBackground)
+            .putBoolean("hide_osm_seams", config.hideOsmTileSeams) // <-- Persist
             .apply()
     }
 
@@ -35,7 +36,8 @@ class AppPreferences(context: Context) {
             showSundial = prefs.getBoolean("show_sundial", true),
             gpsPollingIntervalMs = prefs.getLong("gps_interval_ms", 1000L),
             showTelemetryViewport = prefs.getBoolean("show_telemetry", true),
-            showOsmBackground = prefs.getBoolean("show_osm_bg", false)
+            showOsmBackground = prefs.getBoolean("show_osm_bg", false),
+            hideOsmTileSeams = prefs.getBoolean("hide_osm_seams", true)
         )
     }
 

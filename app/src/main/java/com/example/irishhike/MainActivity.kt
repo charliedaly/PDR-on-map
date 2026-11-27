@@ -262,7 +262,7 @@ fun MainDiagnosticScreen(
             onExportPdf = {
                 activeRoute?.let { route ->
                     coroutineScope.launch(Dispatchers.IO) {
-                        val pdfFile = RouteReportExporter.exportRouteCardPdf(context, route, hikeConfig)
+                        val pdfFile = RouteReportExporter.exportRouteCardPdf(context, route, hikeConfig, mapConfig)
                         withContext(Dispatchers.Main) {
                             if (pdfFile != null) {
                                 Toast.makeText(context, "Saved Route Card to:\n${pdfFile.name}", Toast.LENGTH_LONG).show()
@@ -387,6 +387,7 @@ fun MainDiagnosticScreen(
                     activeEkfState = ekfState,
                     isTracking = isTracking,
                     isPlaybackActive = (isPlaybackPlaying || isPlaybackPaused),
+                    playbackTimestampMs = playbackProgress.currentTimestampMs,
                     onToggleTracking = {
                         if (isTracking) {
                             onStopTracking()
@@ -438,7 +439,8 @@ fun MainDiagnosticScreen(
                                     route = activeRoute,
                                     breadcrumbs = breadcrumbs,
                                     mapConfig = mapConfig,
-                                    breadcrumbConfig = breadcrumbConfig
+                                    breadcrumbConfig = breadcrumbConfig,
+                                    waypointArrivalTimes = waypointArrivalTimes
                                 )
                                 withContext(Dispatchers.Main) {
                                     if (file != null) {

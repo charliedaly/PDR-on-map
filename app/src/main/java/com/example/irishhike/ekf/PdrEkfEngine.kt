@@ -358,8 +358,11 @@ class PdrEkfEngine(val config: EkfConfig = EkfConfig()) {
             else -> 0.008
         }
 
+        val stateTimestamp = maxOf(lastGpsTimestampMs, lastStepTimestampMs)
+        val finalTimestampMs = if (stateTimestamp > 0L) stateTimestamp else System.currentTimeMillis()
+
         return EkfState(
-            timestampMs = lastGpsTimestampMs.coerceAtLeast(lastStepTimestampMs).coerceAtLeast(System.currentTimeMillis()),
+            timestampMs = finalTimestampMs,
             position = Estimate(Vector2D(posX, posY), posVarCombined),
             velocity = Estimate(Vector2D(velX, velY), 0.05),
             bearingRad = Estimate(currentHeadingRad, bearingVar),

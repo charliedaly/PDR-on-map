@@ -141,10 +141,10 @@ class HikeViewModel : ViewModel() {
 
             withContext(Dispatchers.Main) {
                 if (exportedFile != null) {
-                    val folderName = exportedFile.parentFile?.name ?: "hillwalking"
+                    val routeFolderName = exportedFile.parentFile?.parentFile?.name ?: (currentRoute?.name ?: "route")
                     Toast.makeText(
                         context,
-                        "Saved ${history.size} breadcrumbs to:\nhillwalking/$folderName/${exportedFile.name}",
+                        "Saved ${history.size} breadcrumbs to:\n$routeFolderName/breadcrumbs/${exportedFile.name}",
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
@@ -301,21 +301,31 @@ class HikeViewModel : ViewModel() {
 
         viewModelScope.launch(Dispatchers.IO) {
             val currentRoute = activeRoute.value
-            val targetDir = HikerTrackExporter.resolveRouteDirectory(
+            val targetDir = HikerTrackExporter.resolveBreadcrumbsDirectory(
                 context,
                 currentRoute?.name,
                 currentRoute?.sourceUri
             )
-            val file = HikeRepository.telemetryRecorder.saveToTimestampedFile(targetDir)
+            val file = if (HikeRepository.hikeConfig.value.saveTelemetryFiles) {
+                HikeRepository.telemetryRecorder.saveToTimestampedFile(targetDir)
+            } else {
+                null
+            }
             val count = HikeRepository.telemetryRecorder.getEvents().size
 
             withContext(Dispatchers.Main) {
                 if (file != null && file.exists()) {
-                    val routeFolderName = targetDir.name
+                    val routeFolderName = targetDir.parentFile?.name ?: (currentRoute?.name ?: "route")
                     Toast.makeText(
                         context,
-                        "Saved $count telemetry events to:\nhillwalking/$routeFolderName/${file.name}",
+                        "Saved $count telemetry events to:\n$routeFolderName/breadcrumbs/${file.name}",
                         Toast.LENGTH_LONG
+                    ).show()
+                } else if (!HikeRepository.hikeConfig.value.saveTelemetryFiles) {
+                    Toast.makeText(
+                        context,
+                        "Telemetry saving disabled in settings",
+                        Toast.LENGTH_SHORT
                     ).show()
                 } else {
                     android.util.Log.e("HikeViewModel", "Failed to save telemetry file!")

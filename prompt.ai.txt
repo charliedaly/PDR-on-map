@@ -3,7 +3,7 @@ The project is nearly complete.
 Snag list 2026-11-25
 ++++++++++++++++++++
 
-1. The start page has the map of ireland using topo tiles.
+[DONE] 1. The start page has the map of ireland using topo tiles.
 	But
 		a) The South, West and North border of ireland is missing sections. This is quite important as contour of ireland would be quite recognisable to most users of the app and it would be a good identifier.
 		b) Strange things happen as you zoom into those border areas. Frequently, the wrong tiles are shown or the tiles are displayed incorrectly.
@@ -11,25 +11,29 @@ Snag list 2026-11-25
 			This is OK when there is a route and you have downloaded more detailed files of the route location. You would expect the outer regions of the route to have different zoom levels but not for ireland.
 			It is possible that some non route areas have different zoom levels. I'm not sure how to fix that.
 			
-2. The sun marker doesn't make sense to me.
+[ALMOST DONE. NEED the souther arc view of the sun. => will display nicely.]
+ 2. The sun marker doesn't make sense to me.
 	I think it should be that the white dot in the middle represents the hiker and the yellow dot represents the sun. So, it should start in the East and gradually throughout the day it should move towards the West. It presumably will be higher when in the South and that could be indicated by having a shorter distance to the hiker. Or maybe you have a better idea.
 	
 	While the sun is there, it might as well indicate when sunrise and sunset happen. On the west side of the circle, where the sun will be at sunset, a circle with the sunset time could be shown. (This would be useful for hikers. - Sunrise would not be as useful, but the day's sunrise could also be shown for completeness.)
 	
-3. Exporting the image of the waypoints should be on the waypoint list page - not on the route editing page. The route editing page should only be for editing a route.
+[DONE] 3. Exporting the image of the waypoints should be on the waypoint list page - not on the route editing page. The route editing page should only be for editing a route.
+-> Delete the icon on the route editing page.
 
 4. The waypoint list page would be better with just one line per waypoint. Which means that the description won't fit. Maybe click on a waypoint to see all the details of the waypoint. 
 
 5. The list page has the pdf export icon and the image export icon.
+[DONE] [Maybe there should be one export that gives both the image and the sheet.]
 	There should be consistency in the saving directories of these export items. The should always be saved in the same directory as the route file (csv or gpx) that gave rise to them.
 
 6. The route edit page should have no options on the bottom of the screen (Save and spreadsheet are already on the top of the screen. And there should be no export options anywhere on the edit page.
 
-7. The pdf route card should be even more condensed. The columns should not be much wider than required to hold the numeric values. The name column maybe wide enough to hold the longest of the names unless they are crazy long. The description field could go in the comment (just if it fits ... No need for wrapping).
+[DONE] 7. The pdf route card should be even more condensed. The columns should not be much wider than required to hold the numeric values. The name column maybe wide enough to hold the longest of the names unless they are crazy long. The description field could go in the comment (just if it fits ... No need for wrapping).
 
-8. The disable telemetry save doesn't seem to work.
+[DONE] 8. The disable telemetry save doesn't seem to work. Thoughy remove the toast saying not done!
 
 9. The track image is good, but doesn't seem to follow the settings (breadcrumb and map). It would be good to be able to control gridlines and breadcrumb colour and to see the waypoint times etc.
+Mostly DONE ... gridlines need  labels and more consistency.
 
 10. The breadcrumbs (and telemetry) (if they are saved) should be in the route directory in a breadcrumbs subdirectory. All the data about a route would be in route/ and all the info about a particular hike would be in route/breadcrumbs/
 
@@ -42,4 +46,52 @@ I can imagine that an algorithm would look something like this. Find the most cr
 
 14. I'm not sure if it makes sense, but it would be nice to know which waypoint is being chased during a hike. Someone might change the current waypoint manually. This would be useful to know in the track. It might be awkward to do, but I will mention it anyway. It would mean either that a manual change would be stored with the breadcrumb, or that the current waypoint was being stored with a breadcrumb.
 
-15. When the sun dial indicator is om during tracking, it should show the sun as it was at the time that the breadcrumb was laid. So, it will move as the track progresses.
+15. When the sun dial indicator is on during tracking, it should show the sun as it was at the time that the breadcrumb was laid. So, it will move as the track progresses.
+
+[More on ireland map display.]
+
+When the app starts, it displays an image of Ireland.Except that the Western, Southern and Northern areas are clipped. At that zoom level, I am presumably using zoom level 8. On the west coast, when I zoom into level 9, suddenly those western edges appear, except that the new tiles seem to be covered with a narrow vertical blue band where the level 8 tiles cut off.
+On the Northern border, at level 8, the top of the Ireland is clipped and it is replaced by tiles from the East ... the Scottish shore. At some zoom levels, the border tiles reverse or become mirror images. This indicates to me a problem with coordutils at the Southern Western and Northern borders. Maybe using the OSM topo tiles require going outside the borders of Ireland that coord utils use and this causes incorrect versions of latitude and longitude which then causes problems when the OSM tiles are transformed to fit in the irish metric grid. Can you think of a solution? Please don't change any files, just give me your analysis.
+
+[Fixed by gemini 3.6.]
+
+Proposed UI Layout Options:
+A single slightly larger circular widget (~56dp).
+•
+Sunrise time printed subtly on the lower-left (East) edge, Sunset time printed on the lower-right (West) edge.
+•
+Sun dot moves smoothly inside the circle, getting closer to the white hiker dot at midday.
+
+[3.5]
+[DONE] * Telemetry files still saving.
+* Combine waypoint export ... waypoint list and map display into one pdf ... stored where the route.csv file is. (Might be problematic ... it has messed this up before).
+* 13. It would be good if there was a clear status associated with the map. E.g. Route selected, hike started, editing, etc. This might make it easier to work out what should be on the screen at any one time.
+(e.g. when no route selected should not have a route viewport.)
+
+
+** Sort out the sun. Southern ark would be best for the playback.
+Probably also for the hike ... just say line up the sun with the direction of the sun in the dial and S is indicated.
+
+** Also add a magnifying glass to the map 1x, 2x, 3x (different from zoom, it just enlarges the map size ... makes it easier to read for those with bad eysight - zoom just keeps showing more detail => text gets smaller!)
+Maybe an indicator on other side of zoom to indicate magnification.
+
+- PDF map and track image still not properly gridded.
+
+- Edit route needs to lose image and bottom links.
+
+- Waypoint list just one line per waypoint.
+
+** If you zoom into point on Ireland, then that's the centre for create route. If not, then create route starts at ireland and you can zoom into where you want the first point. Then add points.
+Can zoom out as much as you want, but the area of a route should be limited. (Or if area too large, then download to a much smaller zoom amount.)
+
+** Nov 27 **
+* Delete icon on route editing page and also the map image code it generates. (and also the spreadsheet and save option at the bottom (since the icons are already at the top))
+* Fix Sun Dial
+* When a route is loaded, old track data should be cleared. The page should zoom in on only the route.
+** The track data should save the associated route and when loaded, that route is also loaded.
+* Magnifying glass in the options and can zoom (pixelated) from 1 to 5 (when selected)
+** In the image of the route + track, the text should be better placed to avoid overwriting existing text.
+** Would it be possible for the Map generated in MapScreen to also provide the code for the image file in both the track image and the image in the pdf export of the waypoints. Seems like a much neater way to generate it.
+** Images ... gridlines need to be more consistent ... i.e. through the whole image.
+** The waypoint list page would be better with just one line per waypoint. Which means that the description won't fit. Maybe click on a waypoint to see all the details of the waypoint. 
+** Have a new waypoint settings tab (=> more room in map settings for magnifying glass)

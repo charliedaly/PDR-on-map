@@ -2,7 +2,9 @@ package com.example.irishhike.util
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.util.Log
 import com.example.irishhike.model.Breadcrumb
 import java.io.File
@@ -17,10 +19,10 @@ object HikerTrackExporter {
     private const val TAG = "HikerTrackExporter"
 
     /**
-     * Resolves the target directory:
-     *   Download / hillwalking / <route_name> /
-     *
-     * Tries public Download first; falls back to app external Download if permission is restricted.
+     * Resolves the target route directory:
+     * 1. Attempts to resolve the exact parent directory from routeUri if available.
+     * 2. Falls back to public: Download / hillwalking / <route_name> /
+     * 3. Falls back to app external files: Android/data/.../files/Download/hillwalking/<route_name> /
      */
     fun resolveRouteDirectory(context: Context, routeName: String? = null, routeUri: Uri? = null): File {
         val cleanRouteName = when {
@@ -29,7 +31,41 @@ object HikerTrackExporter {
             else -> "default"
         }.replace(Regex("[^a-zA-Z0-9._-]"), "_")
 
-        // 1. Primary: Public Downloads / hillwalking / <route_name>
+        // 1. Try to extract parent directory directly from routeUri if available
+        if (routeUri != null) {
+            try {
+                if (routeUri.scheme == "file") {
+                    val path = routeUri.path
+                    if (!path.isNullOrBlank()) {
+                        val file = File(path)
+                        val parent = file.parentFile
+                        if (parent != null && parent.exists() && parent.canWrite()) {
+                            Log.i(TAG, "Resolved route directory from file URI: ${parent.absolutePath}")
+                            return parent
+                        }
+                    }
+                } else if (routeUri.scheme == "content") {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT &&
+                        DocumentsContract.isDocumentUri(context, routeUri)
+                    ) {
+                        val docId = DocumentsContract.getDocumentId(routeUri)
+                        if (docId.startsWith("primary:")) {
+                            val relPath = docId.substringAfter("primary:")
+                            val file = File(Environment.getExternalStorageDirectory(), relPath)
+                            val parent = file.parentFile
+                            if (parent != null && parent.exists() && parent.canWrite()) {
+                                Log.i(TAG, "Resolved route directory from document URI: ${parent.absolutePath}")
+                                return parent
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not resolve direct parent from routeUri: ${e.message}")
+            }
+        }
+
+        // 2. Primary: Public Downloads / hillwalking / <route_name>
         val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         val primaryDir = File(File(publicDownloads, "hillwalking"), cleanRouteName)
 
@@ -45,13 +81,12 @@ object HikerTrackExporter {
             null
         }
 
-        // 2. Guaranteed fallback: app external files directory (visible on PC via USB)
-        // Path: /storage/emulated/0/Android/data/com.example.irishhike/files/Download/hillwalking/<route_name>
         if (targetDir != null && targetDir.canWrite()) {
             Log.i(TAG, "Resolved target route directory: ${targetDir.absolutePath}")
             return targetDir
         }
 
+        // 3. Fallback: app external files directory
         val appExternalDownloads = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: context.filesDir
         val fallbackDir = File(File(appExternalDownloads, "hillwalking"), cleanRouteName)
@@ -63,8 +98,24 @@ object HikerTrackExporter {
     }
 
     /**
-     * Exports breadcrumbs to a .gpx file inside Download/hillwalking/<route_name>/
-     * Designed to be called safely from a background coroutine.
+     * Resolves the 'breadcrumbs' subdirectory within the route directory:
+     *   <route_directory> / breadcrumbs /
+     */
+    fun resolveBreadcrumbsDirectory(context: Context, routeName: String? = null, routeUri: Uri? = null): File {
+        val routeDir = resolveRouteDirectory(context, routeName, routeUri)
+        val breadcrumbsDir = File(routeDir, "breadcrumbs")
+        if (!breadcrumbsDir.exists()) {
+            breadcrumbsDir.mkdirs()
+        }
+        return if (breadcrumbsDir.exists() && breadcrumbsDir.canWrite()) {
+            breadcrumbsDir
+        } else {
+            routeDir
+        }
+    }
+
+    /**
+     * Exports breadcrumbs to a .gpx file inside <route_directory>/breadcrumbs/
      */
     fun exportBreadcrumbsToGpx(
         context: Context,
@@ -74,7 +125,7 @@ object HikerTrackExporter {
     ): File? {
         if (breadcrumbs.isEmpty()) return null
 
-        val targetDir = resolveRouteDirectory(context, routeName, routeUri)
+        val targetDir = resolveBreadcrumbsDirectory(context, routeName, routeUri)
         val timeFormatter = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
         val timestampStr = timeFormatter.format(Date())
         val filename = "bc-$timestampStr.gpx"

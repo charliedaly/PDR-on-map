@@ -257,7 +257,12 @@ private object IrishGridConverter {
         return b * F0 * (ma - mb + mc - md)
     }
 
-    private fun projectToGridInternal(latLon: LatLon): IrishGridReference {
+    fun wgs84ToContinuousMetric(latLon: LatLon): FullCoordinates {
+        val irl75 = wgs84ToIrl75Internal(latLon)
+        return projectToContinuousMetricInternal(irl75)
+    }
+
+    private fun projectToContinuousMetricInternal(latLon: LatLon): FullCoordinates {
         val phi = Math.toRadians(latLon.latitude)
         val lam = Math.toRadians(latLon.longitude)
         val phi0 = Math.toRadians(LAT0)
@@ -303,11 +308,16 @@ private object IrishGridConverter {
 
         val northingTotal = N0 + m + nTerm2 + nTerm3 + nTerm4
 
-        val col = (eastingTotal / 100000.0).toInt().coerceIn(0, 4)
-        val row = (4 - (northingTotal / 100000.0).toInt()).coerceIn(0, 4)
+        return FullCoordinates(eastingTotal, northingTotal)
+    }
 
-        val localEasting = (eastingTotal % 100000.0).let { if (it < 0) it + 100000.0 else it }
-        val localNorthing = (northingTotal % 100000.0).let { if (it < 0) it + 100000.0 else it }
+    private fun projectToGridInternal(latLon: LatLon): IrishGridReference {
+        val coords = projectToContinuousMetricInternal(latLon)
+        val col = (coords.x / 100000.0).toInt().coerceIn(0, 4)
+        val row = (4 - (coords.y / 100000.0).toInt()).coerceIn(0, 4)
+
+        val localEasting = (coords.x % 100000.0).let { if (it < 0) it + 100000.0 else it }
+        val localNorthing = (coords.y % 100000.0).let { if (it < 0) it + 100000.0 else it }
 
         return IrishGridReference(
             letter = gridLetters[row][col],
@@ -374,11 +384,10 @@ private object IrishGridConverter {
 object CoordinateUtils {
 
     fun latLonToMetric(lat: Double, lon: Double): Location {
-        val gridRef = IrishGridConverter.Wgs84ToIrishGrid(LatLon(lat, lon))
-        val baseOffset = gridLetterMap[gridRef.letter] ?: Pair(0.0, 0.0)
+        val coords = IrishGridConverter.wgs84ToContinuousMetric(LatLon(lat, lon))
         return Location(
-            x = baseOffset.first + gridRef.easting,
-            y = baseOffset.second + gridRef.northing,
+            x = coords.x,
+            y = coords.y,
             altitude = 0.0
         )
     }
@@ -387,22 +396,7 @@ object CoordinateUtils {
      * Converts Irish National Grid metric coordinates (x, y) into WGS84 latitude and longitude Pair(lat, lon).
      */
     fun metricToLatLon(x: Double, y: Double): Pair<Double, Double> {
-        val col = (x / 100000.0).toInt().coerceIn(0, 4)
-        val row = (4 - (y / 100000.0).toInt()).coerceIn(0, 4)
-        val letter = gridLetters[row][col]
-
-        val localE = (x % 100000.0).let { if (it < 0) it + 100000.0 else it }
-        val localN = (y % 100000.0).let { if (it < 0) it + 100000.0 else it }
-
-        val letterDefault = letterCorrectionMap[letter] ?: GridOffset(0.0, 0.0)
-        val roughUnadjustedE = (localE - letterDefault.eastingOffset).coerceIn(0.0, 99999.0)
-        val roughUnadjustedN = (localN - letterDefault.northingOffset).coerceIn(0.0, 99999.0)
-
-        val correction = IrishGridConverter.getBestOffsetPublic(letter, roughUnadjustedE, roughUnadjustedN)
-        val unadjustedX = x - correction.eastingOffset
-        val unadjustedY = y - correction.northingOffset
-
-        val latLon = IrishGridConverter.metricXYToWgs84(unadjustedX, unadjustedY)
+        val latLon = IrishGridConverter.metricXYToWgs84(x, y)
         return Pair(latLon.latitude, latLon.longitude)
     }
 

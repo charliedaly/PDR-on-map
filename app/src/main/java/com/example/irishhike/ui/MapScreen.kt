@@ -112,6 +112,7 @@ fun MapScreen(
     activeEkfState: EkfState,
     isTracking: Boolean = false,
     isPlaybackActive: Boolean = false,
+    playbackTimestampMs: Long = 0L,
     onToggleTracking: () -> Unit = {},
     currentTargetWaypoint: Waypoint? = null,
     mapConfig: MapConfig = MapConfig(),
@@ -447,7 +448,8 @@ fun MapScreen(
                     sharedTilePaint = sharedTilePaint,
                     sharedPolyMatrix = sharedPolyMatrix,
                     sharedSrcPoly = sharedSrcPoly,
-                    sharedDstPoly = sharedDstPoly
+                    sharedDstPoly = sharedDstPoly,
+                    hideTileSeams = mapConfig.hideOsmTileSeams // <-- Passed here
                 )
             }
 
@@ -839,7 +841,7 @@ fun MapScreen(
 
         // --- UPPER LEFT CORNER: Compass Rose & Dynamic Sundial Widget ---
         val legBearing = if (activeLeg != null) activeLeg.start.bearingTo(activeLeg.target) else null
-        val showSunDial = mapConfig.showSundial && (isTracking || isPlaybackActive) && activeEkfState.isInitializedWithGps
+        val showSunDial = mapConfig.showSundial
 
         Row(
             modifier = Modifier
@@ -863,8 +865,24 @@ fun MapScreen(
             )
 
             if (showSunDial) {
-                val (lat, lon) = CoordinateUtils.metricToLatLon(activeEkfState.position.value)
-                val sunPos = SunPositionUtils.calculateSunPosition(lat, lon, activeEkfState.timestampMs)
+                val (lat, lon) = if (activeEkfState.isInitializedWithGps) {
+                    CoordinateUtils.metricToLatLon(activeEkfState.position.value)
+                } else if (route?.waypoints?.isNotEmpty() == true) {
+                    val firstWp = route.waypoints.first()
+                    CoordinateUtils.metricToLatLon(firstWp.x, firstWp.y)
+                } else {
+                    Pair(53.3, -7.9) // Default central Ireland location
+                }
+
+                val targetTimestamp = if (isPlaybackActive && playbackTimestampMs > 0L) {
+                    playbackTimestampMs
+                } else if (activeEkfState.timestampMs > 0L) {
+                    activeEkfState.timestampMs
+                } else {
+                    System.currentTimeMillis()
+                }
+
+                val sunPos = SunPositionUtils.calculateSunPosition(lat, lon, targetTimestamp)
 
                 SundialWidget(
                     sunPosition = sunPos,
@@ -1059,76 +1077,173 @@ private fun SundialWidget(
 ) {
     Surface(
         shape = CircleShape,
-        color = Color(0xFF0F172A).copy(alpha = 0.90f),
+        color = Color(0xFF0F172A).copy(alpha = 0.93f),
         border = BorderStroke(1.5.dp, if (sunPosition.isAboveHorizon) Color(0xFFFBBF24) else Color(0xFF475569)),
-        shadowElevation = 4.dp,
-        modifier = modifier.size(50.dp)
+        shadowElevation = 6.dp,
+        modifier = modifier.size(64.dp)
     ) {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.size(42.dp)) {
+            Canvas(modifier = Modifier.size(56.dp)) {
                 val cx = size.width / 2f
                 val cy = size.height / 2f
-                val r = size.width / 2f - 4f
+                val r = size.width / 2f - 7f
 
-                val effectiveSunAzimuth = if (isLegView && legBearingDeg != null) {
+                val relativeAzimuth = if (isLegView && legBearingDeg != null) {
                     sunPosition.azimuthDeg - legBearingDeg
                 } else {
                     sunPosition.azimuthDeg
                 }
+                val sunRad = Math.toRadians(relativeAzimuth)
 
-                val sunRad = Math.toRadians(effectiveSunAzimuth)
-                val shadowRad = Math.toRadians(effectiveSunAzimuth + 180.0)
-
+                // Background horizon disk
                 drawCircle(color = Color(0xFF1E293B), radius = r, center = Offset(cx, cy))
+                drawCircle(
+                    color = Color(0xFF334155),
+                    radius = r,
+                    center = Offset(cx, cy),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f)
+                )
+
+                if (!isLegView) {
+                    // --- Normal Map Mode: Hybrid Solar Compass Rose ---
+                    val tickLen = 4f
+                    drawLine(Color(0xFF38BDF8), Offset(cx, cy - r), Offset(cx, cy - r + tickLen), strokeWidth = 2f) // N (Cyan)
+                    drawLine(Color(0xFF64748B), Offset(cx, cy + r - tickLen), Offset(cx, cy + r), strokeWidth = 1.5f) // S
+                    drawLine(Color(0xFF64748B), Offset(cx + r - tickLen, cy), Offset(cx + r, cy), strokeWidth = 1.5f) // E
+                    drawLine(Color(0xFF64748B), Offset(cx - r, cy), Offset(cx - r + tickLen, cy), strokeWidth = 1.5f) // W
+
+                    // Target Waypoint Gold Arrow if leg is active
+                    if (legBearingDeg != null) {
+                        val legRad = Math.toRadians(legBearingDeg)
+                        val arrowX = cx + (r * 0.85f * sin(legRad)).toFloat()
+                        val arrowY = cy - (r * 0.85f * cos(legRad)).toFloat()
+                        drawLine(
+                            color = Color(0xFFFFD700),
+                            start = Offset(cx, cy),
+                            end = Offset(arrowX, arrowY),
+                            strokeWidth = 2.5f,
+                            cap = androidx.compose.ui.graphics.StrokeCap.Round
+                        )
+                        drawCircle(color = Color(0xFFFFD700), radius = 3f, center = Offset(arrowX, arrowY))
+                    }
+                } else {
+                    // --- Leg View Mode: Hiker Sight-Line Gauge ---
+                    // 12 o'clock Ahead direction marker
+                    drawLine(Color(0xFFFFD700), Offset(cx, cy - r), Offset(cx, cy - r + 5f), strokeWidth = 2.5f)
+                }
+
+                // Render Sunset & Sunrise Markers on the horizon ring
+                if (sunPosition.sunsetFormatted.isNotEmpty()) {
+                    val relSunsetAz = if (isLegView && legBearingDeg != null) {
+                        sunPosition.sunsetAzimuthDeg - legBearingDeg
+                    } else {
+                        sunPosition.sunsetAzimuthDeg
+                    }
+                    val sunsetRad = Math.toRadians(relSunsetAz)
+                    val ssX = cx + (r * sin(sunsetRad)).toFloat()
+                    val ssY = cy - (r * cos(sunsetRad)).toFloat()
+                    drawCircle(color = Color(0xFFF59E0B), radius = 3f, center = Offset(ssX, ssY))
+                }
+
+                if (sunPosition.sunriseFormatted.isNotEmpty()) {
+                    val relSunriseAz = if (isLegView && legBearingDeg != null) {
+                        sunPosition.sunriseAzimuthDeg - legBearingDeg
+                    } else {
+                        sunPosition.sunriseAzimuthDeg
+                    }
+                    val srRad = Math.toRadians(relSunriseAz)
+                    val srX = cx + (r * sin(srRad)).toFloat()
+                    val srY = cy - (r * cos(srRad)).toFloat()
+                    drawCircle(color = Color(0xFF38BDF8), radius = 2.5f, center = Offset(srX, srY))
+                }
 
                 if (sunPosition.isAboveHorizon) {
-                    val shadowLength = (r * (1.0 - (sunPosition.elevationDeg / 90.0).coerceIn(0.2, 0.85))).toFloat()
-                    val shadowX = cx + (shadowLength * sin(shadowRad)).toFloat()
-                    val shadowY = cy - (shadowLength * cos(shadowRad)).toFloat()
+                    // Sun distance from hiker: 0 at zenith (90° overhead), r at horizon (0°)
+                    val sunDistance = (r * (1.0 - (sunPosition.elevationDeg / 90.0).coerceIn(0.0, 1.0))).toFloat()
+                    val sunX = cx + (sunDistance * sin(sunRad)).toFloat()
+                    val sunY = cy - (sunDistance * cos(sunRad)).toFloat()
 
+                    // Faint ray from hiker to sun
                     drawLine(
-                        color = Color.Black.copy(alpha = 0.85f),
+                        color = Color(0x55FBBF24),
                         start = Offset(cx, cy),
-                        end = Offset(shadowX, shadowY),
-                        strokeWidth = 3f,
-                        cap = androidx.compose.ui.graphics.StrokeCap.Round
+                        end = Offset(sunX, sunY),
+                        strokeWidth = 1.5f
                     )
 
-                    val sunX = cx + (r * sin(sunRad)).toFloat()
-                    val sunY = cy - (r * cos(sunRad)).toFloat()
-
-                    drawCircle(color = Color(0xFFFBBF24), radius = 4f, center = Offset(sunX, sunY))
-                    drawCircle(color = Color(0xFFFEF08A), radius = 2f, center = Offset(sunX, sunY))
+                    // Glowing Sun dot
+                    drawCircle(color = Color(0x44FBBF24), radius = 6f, center = Offset(sunX, sunY))
+                    drawCircle(color = Color(0xFFFBBF24), radius = 3.5f, center = Offset(sunX, sunY))
+                    drawCircle(color = Color(0xFFFFFBEB), radius = 1.5f, center = Offset(sunX, sunY))
                 } else {
+                    // Moon / Night indicator
                     val moonX = cx + (r * sin(sunRad)).toFloat()
                     val moonY = cy - (r * cos(sunRad)).toFloat()
                     drawCircle(color = Color(0xFF94A3B8), radius = 3f, center = Offset(moonX, moonY))
                 }
 
-                drawCircle(color = Color(0xFF94A3B8), radius = 3.5f, center = Offset(cx, cy))
-                drawCircle(color = Color.White, radius = 2f, center = Offset(cx, cy))
+                // Hiker at center (white dot with subtle halo)
+                drawCircle(color = Color(0x66FFFFFF), radius = 4.5f, center = Offset(cx, cy))
+                drawCircle(color = Color.White, radius = 2.5f, center = Offset(cx, cy))
             }
 
-            val text = if (sunPosition.isAboveHorizon) {
-                "%.0f°".format(sunPosition.elevationDeg)
+            // Sunrise (East / Left)
+            if (sunPosition.sunriseFormatted.isNotEmpty()) {
+                Text(
+                    text = sunPosition.sunriseFormatted,
+                    style = TextStyle(
+                        color = Color(0xFF94A3B8),
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.Monospace
+                    ),
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 2.dp)
+                )
+            }
+
+            // Sunset (West / Right)
+            if (sunPosition.sunsetFormatted.isNotEmpty()) {
+                Text(
+                    text = sunPosition.sunsetFormatted,
+                    style = TextStyle(
+                        color = Color(0xFFF59E0B),
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    ),
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 2.dp)
+                )
+            }
+
+            // Bottom status: remaining daylight or elevation
+            val bottomText = if (sunPosition.isAboveHorizon) {
+                if (sunPosition.remainingDaylightText.isNotEmpty()) {
+                    sunPosition.remainingDaylightText
+                } else {
+                    "%.0f°".format(sunPosition.elevationDeg)
+                }
             } else {
                 "Dusk"
             }
 
             Text(
-                text = text,
+                text = bottomText,
                 style = TextStyle(
                     color = if (sunPosition.isAboveHorizon) Color(0xFFFBBF24) else Color(0xFF94A3B8),
-                    fontSize = 8.sp,
+                    fontSize = 7.5.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 ),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 3.dp)
+                    .padding(bottom = 2.dp)
             )
         }
     }
@@ -1754,6 +1869,21 @@ private fun AdvancedSettingsTab(
             Switch(
                 checked = hikeConfig.saveTelemetryFiles,
                 onCheckedChange = { onUpdateHikeConfig { cfg -> cfg.copy(saveTelemetryFiles = it) } }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Hide Tile Seams (Overdraw)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Overlaps tile boundaries by 1 pixel to hide seams", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = mapConfig.hideOsmTileSeams,
+                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(hideOsmTileSeams = it) } }
             )
         }
 

@@ -33,7 +33,8 @@ object MapLayerDrawers {
         sharedTilePaint: android.graphics.Paint,
         sharedPolyMatrix: android.graphics.Matrix,
         sharedSrcPoly: FloatArray,
-        sharedDstPoly: FloatArray
+        sharedDstPoly: FloatArray,
+        hideTileSeams: Boolean = false // <-- Added parameter
     ) {
         if (camera.currentScale <= 0.0) return
 
@@ -55,10 +56,38 @@ object MapLayerDrawers {
                     pSE.x.isFinite() && pSE.y.isFinite() &&
                     pSW.x.isFinite() && pSW.y.isFinite()
                 ) {
-                    sharedDstPoly[0] = pNW.x; sharedDstPoly[1] = pNW.y
-                    sharedDstPoly[2] = pNE.x; sharedDstPoly[3] = pNE.y
-                    sharedDstPoly[4] = pSE.x; sharedDstPoly[5] = pSE.y
-                    sharedDstPoly[6] = pSW.x; sharedDstPoly[7] = pSW.y
+                    var nwX = pNW.x; var nwY = pNW.y
+                    var neX = pNE.x; var neY = pNE.y
+                    var seX = pSE.x; var seY = pSE.y
+                    var swX = pSW.x; var swY = pSW.y
+
+                    if (hideTileSeams) {
+                        // Expand the quad corners outward from the center by 1.0 screen pixel
+                        val cx = (nwX + neX + seX + swX) / 4f
+                        val cy = (nwY + neY + seY + swY) / 4f
+                        val expandPx = 1.0f
+
+                        val dNWx = nwX - cx; val dNWy = nwY - cy
+                        val lenNW = kotlin.math.hypot(dNWx, dNWy)
+                        if (lenNW > 0f) { nwX += (dNWx / lenNW) * expandPx; nwY += (dNWy / lenNW) * expandPx }
+
+                        val dNEx = neX - cx; val dNEy = neY - cy
+                        val lenNE = kotlin.math.hypot(dNEx, dNEy)
+                        if (lenNE > 0f) { neX += (dNEx / lenNE) * expandPx; neY += (dNEy / lenNE) * expandPx }
+
+                        val dSEx = seX - cx; val dSEy = seY - cy
+                        val lenSE = kotlin.math.hypot(dSEx, dSEy)
+                        if (lenSE > 0f) { seX += (dSEx / lenSE) * expandPx; seY += (dSEy / lenSE) * expandPx }
+
+                        val dSWx = swX - cx; val dSWy = swY - cy
+                        val lenSW = kotlin.math.hypot(dSWx, dSWy)
+                        if (lenSW > 0f) { swX += (dSWx / lenSW) * expandPx; swY += (dSWy / lenSW) * expandPx }
+                    }
+
+                    sharedDstPoly[0] = nwX; sharedDstPoly[1] = nwY
+                    sharedDstPoly[2] = neX; sharedDstPoly[3] = neY
+                    sharedDstPoly[4] = seX; sharedDstPoly[5] = seY
+                    sharedDstPoly[6] = swX; sharedDstPoly[7] = swY
 
                     sharedPolyMatrix.reset()
                     if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {

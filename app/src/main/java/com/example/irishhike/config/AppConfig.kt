@@ -98,5 +98,6 @@ data class MapConfig(
     val showSundial: Boolean = true,       // Toggle displaying sundial indicator
     val gpsPollingIntervalMs: Long = 1000L,
     val showTelemetryViewport: Boolean = true,
-    val showOsmBackground: Boolean = false
+    val showOsmBackground: Boolean = false,
+    val hideOsmTileSeams: Boolean = true // Toggle to eliminate tile joins
 )
