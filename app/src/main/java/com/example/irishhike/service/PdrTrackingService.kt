@@ -11,6 +11,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.hardware.SensorManager
+import android.location.LocationListener
+import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -21,12 +23,13 @@ import android.media.AudioTrack
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Bundle
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
-import com.example.irishhike.config.PhoneMount
 import com.example.irishhike.ekf.PdrEkfEngine
 import com.example.irishhike.model.Breadcrumb
 import com.example.irishhike.model.Location
@@ -59,7 +62,9 @@ class PdrTrackingService : Service() {
     private lateinit var ekfEngine: PdrEkfEngine
     private lateinit var stepDetector: PdrStepDetector
     private lateinit var fusedLocationClient: FusedLocationProviderClient
+    private var rawLocationManager: LocationManager? = null
     private var locationCallback: LocationCallback? = null
+    private var rawGpsListener: LocationListener? = null
     private var gpsHandlerThread: HandlerThread? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -73,6 +78,7 @@ class PdrTrackingService : Service() {
 
     private var breadcrumbIdSeq = 1L
     private var activeGpsIntervalMs = 1000L
+    private var lastFixProcessedTimestampMs = 0L
 
     private val audioDeviceCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
         object : AudioDeviceCallback() {
@@ -90,6 +96,7 @@ class PdrTrackingService : Service() {
         super.onCreate()
         ekfEngine = PdrEkfEngine()
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
+        rawLocationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
         HikeRepository.initTts(this)
@@ -111,8 +118,11 @@ class PdrTrackingService : Service() {
 
         stepDetector.mount = HikeRepository.hikeConfig.value.phoneMount
 
+        // Uncapped WakeLock to keep CPU running while phone is in pocket with screen off
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IrishHike::WakeLock")
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IrishHike::BgGpsWakeLock").apply {
+            setReferenceCounted(false)
+        }
 
         initMediaSession()
         observeConfigurationChanges()
@@ -229,21 +239,10 @@ class PdrTrackingService : Service() {
                     return super.onMediaButtonEvent(mediaButtonIntent)
                 }
 
-                override fun onPlay() {
-                    HikeRepository.announceBearingAndDistance()
-                }
-
-                override fun onPause() {
-                    HikeRepository.announceBearingAndDistance()
-                }
-
-                override fun onSkipToNext() {
-                    HikeRepository.advanceToNextLeg()
-                }
-
-                override fun onSkipToPrevious() {
-                    HikeRepository.goToPreviousLeg()
-                }
+                override fun onPlay() = HikeRepository.announceBearingAndDistance()
+                override fun onPause() = HikeRepository.announceBearingAndDistance()
+                override fun onSkipToNext() = HikeRepository.advanceToNextLeg()
+                override fun onSkipToPrevious() = HikeRepository.goToPreviousLeg()
             })
         }
     }
@@ -330,27 +329,6 @@ class PdrTrackingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
-            val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
-            }
-            if (keyEvent != null && keyEvent.action == KeyEvent.ACTION_DOWN) {
-                when (keyEvent.keyCode) {
-                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                    KeyEvent.KEYCODE_HEADSETHOOK,
-                    KeyEvent.KEYCODE_MEDIA_PLAY,
-                    KeyEvent.KEYCODE_MEDIA_PAUSE -> HikeRepository.announceBearingAndDistance()
-                    KeyEvent.KEYCODE_MEDIA_NEXT,
-                    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> HikeRepository.advanceToNextLeg()
-                    KeyEvent.KEYCODE_MEDIA_PREVIOUS,
-                    KeyEvent.KEYCODE_MEDIA_REWIND -> HikeRepository.goToPreviousLeg()
-                }
-            }
-        }
-
         when (intent?.action) {
             ACTION_START -> startTrackingService()
             ACTION_STOP -> stopTrackingService()
@@ -366,10 +344,12 @@ class PdrTrackingService : Service() {
         HikeRepository.clearBreadcrumbs()
         HikeRepository.telemetryRecorder.clear()
         ekfEngine.reset()
+        GpsValidationUtils.reset() // Reset GPS validation coordinates to prevent false rejections
         breadcrumbIdSeq = 1L
+        lastFixProcessedTimestampMs = 0L
 
         createNotificationChannel()
-        val notification = buildNotification("PDR Tracking Active (1 Hz EKF)")
+        val notification = buildNotification("Irish Hike: Background tracking active")
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -381,7 +361,10 @@ class PdrTrackingService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        wakeLock?.acquire()
+        // Acquire WakeLock so CPU doesn't sleep while screen is off
+        try {
+            wakeLock?.acquire()
+        } catch (_: Exception) {}
 
         mediaSession?.isActive = true
         checkHeadsetAndManageAudioStream()
@@ -406,9 +389,12 @@ class PdrTrackingService : Service() {
         abandonHeadsetAudioFocus()
         mediaSession?.isActive = false
 
-        if (wakeLock?.isHeld == true) {
-            wakeLock?.release()
-        }
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {}
+
         gpsHandlerThread?.quitSafely()
         gpsHandlerThread = null
 
@@ -439,9 +425,11 @@ class PdrTrackingService : Service() {
     private fun startLocationUpdates(intervalMs: Long) {
         stopLocationUpdates()
 
+        // 1. Google Play Services Fused Location Client
         val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
             .setMinUpdateIntervalMillis((intervalMs / 2).coerceAtLeast(200L))
             .setMaxUpdateDelayMillis(0)
+            .setWaitForAccurateLocation(false)
             .build()
 
         locationCallback = object : LocationCallback() {
@@ -462,10 +450,40 @@ class PdrTrackingService : Service() {
         } catch (e: Exception) {
             e.printStackTrace()
         }
+
+        // 2. Hardware GPS Provider Fallback
+        // Guarantees raw satellite updates continue even if Google Play Services throttles in deep sleep
+        try {
+            rawGpsListener = object : LocationListener {
+                override fun onLocationChanged(location: android.location.Location) {
+                    processIncomingLocation(location)
+                }
+                override fun onProviderDisabled(provider: String) {}
+                override fun onProviderEnabled(provider: String) {}
+                @Deprecated("Deprecated in Java")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+            }
+
+            rawLocationManager?.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                intervalMs,
+                0f,
+                rawGpsListener!!,
+                looper
+            )
+        } catch (e: Exception) {
+            Log.w("PdrTrackingService", "Raw GPS listener setup note: ${e.message}")
+        }
     }
 
     private fun processIncomingLocation(location: android.location.Location) {
         val nowMs = System.currentTimeMillis()
+
+        // Deduplicate fixes received simultaneously from both Fused provider and raw GPS provider
+        if (nowMs - lastFixProcessedTimestampMs < 300L) {
+            return
+        }
+
         val validation = GpsValidationUtils.validateFix(
             lat = location.latitude,
             lon = location.longitude,
@@ -476,6 +494,8 @@ class PdrTrackingService : Service() {
         if (validation != GpsValidationResult.VALID && validation != GpsValidationResult.WARN_HIGH_SPEED) {
             return
         }
+
+        lastFixProcessedTimestampMs = nowMs
 
         if (location.hasSpeed() && location.speed > 0.8f && location.hasBearing()) {
             ekfEngine.onGpsHeadingUpdate(Math.toRadians(location.bearing.toDouble()))
@@ -541,6 +561,10 @@ class PdrTrackingService : Service() {
         locationCallback?.let {
             fusedLocationClient.removeLocationUpdates(it)
             locationCallback = null
+        }
+        rawGpsListener?.let {
+            rawLocationManager?.removeUpdates(it)
+            rawGpsListener = null
         }
     }
 

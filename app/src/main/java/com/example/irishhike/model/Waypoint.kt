@@ -13,6 +13,27 @@ class Waypoint(
     val approach: Double = 40.0
 ) : Location(x, y, altitude) {
 
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Waypoint) return false
+        return x == other.x &&
+                y == other.y &&
+                altitude == other.altitude &&
+                name == other.name &&
+                description == other.description &&
+                arrive == other.arrive &&
+                approach == other.approach
+    }
+
+    override fun hashCode(): Int {
+        var result = super.hashCode()
+        result = 31 * result + name.hashCode()
+        result = 31 * result + description.hashCode()
+        result = 31 * result + arrive.hashCode()
+        result = 31 * result + approach.hashCode()
+        return result
+    }
+
     companion object {
         fun fromGridReference(
             name: String,

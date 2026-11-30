@@ -10,13 +10,14 @@ import com.example.irishhike.config.BreadcrumbConfig
 import com.example.irishhike.config.HikeConfig
 import com.example.irishhike.config.MapConfig
 import com.example.irishhike.data.EkfState
+import com.example.irishhike.hike.AppState
 import com.example.irishhike.model.Breadcrumb
 import com.example.irishhike.model.Location
 import com.example.irishhike.model.Route
 import com.example.irishhike.model.Waypoint
+import com.example.irishhike.playback.PlaybackProgress
 import com.example.irishhike.repository.HikeRepository
 import com.example.irishhike.service.PdrTrackingService
-import com.example.irishhike.playback.PlaybackProgress
 import com.example.irishhike.telemetry.TelemetryEvent
 import com.example.irishhike.telemetry.TelemetryRecorder
 import com.example.irishhike.util.HikerTrackExporter
@@ -25,11 +26,14 @@ import com.example.irishhike.util.RouteParser
 import com.example.irishhike.util.TileDownloadManifest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -45,10 +49,52 @@ class HikeViewModel : ViewModel() {
     val hikeMessage: StateFlow<String?> = HikeRepository.hikeMessage
     val navigationMessages: StateFlow<List<com.example.irishhike.hike.NavigationMessage>> = HikeRepository.navigationMessages
     val relativeBearingCorrection: StateFlow<Double> = HikeRepository.relativeBearingCorrection
-    val currentTargetWaypoint: StateFlow<com.example.irishhike.model.Waypoint?> = HikeRepository.currentTargetWaypoint
+    val currentTargetWaypoint: StateFlow<Waypoint?> = HikeRepository.currentTargetWaypoint
     val activeLeg: StateFlow<com.example.irishhike.model.Leg?> = HikeRepository.activeLeg
     val currentLegIndex: StateFlow<Int> = HikeRepository.currentLegIndex
     val waypointArrivalTimes: StateFlow<Map<String, Long>> = HikeRepository.waypointArrivalTimes
+
+    private val _isEditingRoute = MutableStateFlow(false)
+    val isEditingRoute: StateFlow<Boolean> = _isEditingRoute.asStateFlow()
+
+    fun setEditingRoute(isEditing: Boolean) {
+        _isEditingRoute.value = isEditing
+    }
+
+    val isPlaybackPlaying: StateFlow<Boolean> = HikeRepository.trackPlaybackEngine.isPlaying
+    val isPlaybackPaused: StateFlow<Boolean> = HikeRepository.trackPlaybackEngine.isPaused
+    val playbackSpeed: StateFlow<Double> = HikeRepository.trackPlaybackEngine.speedMultiplier
+    val playbackProgress: StateFlow<PlaybackProgress> = HikeRepository.trackPlaybackEngine.progress
+    val playbackEvents: StateFlow<List<com.example.irishhike.playback.TrackPlaybackEvent>> = HikeRepository.trackPlaybackEngine.events
+
+    // Finite State Model
+    val appState: StateFlow<AppState> = combine(
+        activeRoute,
+        isTracking,
+        playbackEvents,
+        isEditingRoute
+    ) { route, tracking, events, editing ->
+        when {
+            editing -> AppState.EDITING_ROUTE
+            events.isNotEmpty() -> AppState.PLAYING_BACK
+            tracking && route != null -> AppState.ACTIVE_HIKE
+            tracking && route == null -> AppState.RECORDING_TRACK
+            route != null -> AppState.ROUTE_SELECTED
+            else -> AppState.EXPLORING_MAP
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, AppState.EXPLORING_MAP)
+
+    private val _breadcrumbs = MutableStateFlow<List<Breadcrumb>>(emptyList())
+    val breadcrumbs: StateFlow<List<Breadcrumb>> = _breadcrumbs.asStateFlow()
+
+    init {
+        HikeRepository.breadcrumbsFlow
+            .conflate()
+            .onEach {
+                _breadcrumbs.value = HikeRepository.getBreadcrumbHistory()
+            }
+            .launchIn(viewModelScope)
+    }
 
     fun goToPreviousLeg() {
         val hike = HikeRepository.activeHike ?: return
@@ -63,41 +109,35 @@ class HikeViewModel : ViewModel() {
         HikeRepository.setCurrentLegIndex(newIndex)
     }
 
-    val isPlaybackPlaying: StateFlow<Boolean> = HikeRepository.trackPlaybackEngine.isPlaying
-    val isPlaybackPaused: StateFlow<Boolean> = HikeRepository.trackPlaybackEngine.isPaused
-    val playbackSpeed: StateFlow<Double> = HikeRepository.trackPlaybackEngine.speedMultiplier
-    val playbackProgress: StateFlow<PlaybackProgress> = HikeRepository.trackPlaybackEngine.progress
-    val playbackEvents: StateFlow<List<com.example.irishhike.playback.TrackPlaybackEvent>> = HikeRepository.trackPlaybackEngine.events
-
-    private val _breadcrumbs = MutableStateFlow<List<Breadcrumb>>(emptyList())
-    val breadcrumbs: StateFlow<List<Breadcrumb>> = _breadcrumbs.asStateFlow()
-
-    init {
-        HikeRepository.breadcrumbsFlow
-            .conflate()
-            .onEach {
-                _breadcrumbs.value = HikeRepository.getBreadcrumbHistory()
-            }
-            .launchIn(viewModelScope)
-    }
-
-    fun startNewRouteCreation(): Route {
-        val currentEkf = ekfState.value
-        val startLoc = if (currentEkf.isInitializedWithGps && currentEkf.position.value.x > 0.0) {
-            Location(currentEkf.position.value.x, currentEkf.position.value.y, currentEkf.altitudeMeters)
-        } else {
-            Location(112608.0, 83583.0, 150.0)
-        }
-
+    fun createRouteWithStartPoint(routeName: String, startLocation: Location): Route {
         val initialWp = Waypoint.fromMetric(
             name = "Start",
-            x = startLoc.x,
-            y = startLoc.y,
-            altitude = startLoc.altitude
+            x = startLocation.x,
+            y = startLocation.y,
+            altitude = startLocation.altitude
         )
-        val newRoute = Route.createFromWaypoints("New Route", listOf(initialWp))
+        val newRoute = Route.createFromWaypoints(routeName, listOf(initialWp))
         HikeRepository.setActiveRoute(newRoute)
+        _isEditingRoute.value = true
         return newRoute
+    }
+
+    // Keep this method so any existing caller without parameters continues to work
+    fun startNewRouteCreation(
+        name: String = "New Route",
+        startLocation: Location? = null
+    ): Route {
+        val resolvedLoc = startLocation ?: if (ekfState.value.isInitializedWithGps && ekfState.value.position.value.x > 0.0) {
+            Location(ekfState.value.position.value.x, ekfState.value.position.value.y, ekfState.value.altitudeMeters)
+        } else {
+            // Geographic centre of Ireland (near Athlone: E 200,000, N 250,000)
+            Location(200000.0, 250000.0, 100.0)
+        }
+        return createRouteWithStartPoint(name, resolvedLoc)
+    }
+
+    fun clearActiveRoute() {
+        HikeRepository.setActiveRoute(null)
     }
 
     fun loadRouteFromUri(context: Context, uri: Uri) {
@@ -110,7 +150,8 @@ class HikeViewModel : ViewModel() {
             val waypoints = RouteParser.parseContent(content)
             val parsedRoute = Route.createFromWaypoints(routeName, waypoints, sourceUri = uri)
 
-            HikeRepository.setActiveRouteWithContent(routeName, content, parsedRoute)
+            val currentlyTracking = isTracking.value
+            HikeRepository.setActiveRouteWithContent(routeName, content, parsedRoute, preserveTracking = currentlyTracking)
             autoFetchRouteTilesInBackground(context.applicationContext, parsedRoute)
         } catch (e: Exception) {
             e.printStackTrace()
@@ -141,10 +182,10 @@ class HikeViewModel : ViewModel() {
 
             withContext(Dispatchers.Main) {
                 if (exportedFile != null) {
-                    val routeFolderName = exportedFile.parentFile?.parentFile?.name ?: (currentRoute?.name ?: "route")
+                    val folderName = exportedFile.parentFile?.parentFile?.name ?: (currentRoute?.name ?: "route")
                     Toast.makeText(
                         context,
-                        "Saved ${history.size} breadcrumbs to:\n$routeFolderName/breadcrumbs/${exportedFile.name}",
+                        "Saved ${history.size} breadcrumbs to:\n$folderName/breadcrumbs/${exportedFile.name}",
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
@@ -206,7 +247,7 @@ class HikeViewModel : ViewModel() {
                     }
                 }
 
-                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                withContext(Dispatchers.Main) {
                     HikeRepository.trackPlaybackEngine.loadEvents(events)
                     _breadcrumbs.value = emptyList()
                     Toast.makeText(
@@ -217,7 +258,7 @@ class HikeViewModel : ViewModel() {
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
-                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                withContext(Dispatchers.Main) {
                     Toast.makeText(context, "Error loading track file", Toast.LENGTH_LONG).show()
                 }
             }
@@ -258,26 +299,6 @@ class HikeViewModel : ViewModel() {
 
     fun setPlaybackSpeed(speed: Double) {
         HikeRepository.trackPlaybackEngine.setSpeedMultiplier(speed)
-    }
-
-    fun setShow1kmGrid(show: Boolean) {
-        updateMapConfig { it.copy(show1kmGrid = show) }
-    }
-
-    fun setShow100mGrid(show: Boolean) {
-        updateMapConfig { it.copy(show100mGrid = show) }
-    }
-
-    fun setLegView(isLeg: Boolean) {
-        updateMapConfig { it.copy(isLegView = isLeg) }
-    }
-
-    fun setDriftCoolOffSec(sec: Long) {
-        updateHikeConfig { it.copy(driftCoolOffSec = sec) }
-    }
-
-    fun setSteadyCoolOffSec(sec: Long) {
-        updateHikeConfig { it.copy(steadyCoolOffSec = sec) }
     }
 
     fun startTracking(context: Context) {
@@ -348,11 +369,14 @@ class HikeViewModel : ViewModel() {
             "${wp.name},${wp.x},${wp.y},${wp.altitude}"
         }
         HikeRepository.setActiveRouteWithContent(routeName, csv, route, preserveTracking = true)
+        _isEditingRoute.value = false
         autoFetchRouteTilesInBackground(context.applicationContext, route)
     }
 
-    fun initTts(context: Context) {
-        HikeRepository.initTts(context)
+    fun clearPlayback() {
+        HikeRepository.trackPlaybackEngine.stop()
+        HikeRepository.trackPlaybackEngine.loadEvents(emptyList())
+        _breadcrumbs.value = emptyList()
     }
 
     fun resetAllSettings(context: Context) {

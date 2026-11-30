@@ -2,32 +2,33 @@ package com.example.irishhike.util
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asAndroidBitmap
 import android.util.Log
 import com.example.irishhike.config.BreadcrumbConfig
 import com.example.irishhike.config.HikeConfig
 import com.example.irishhike.config.MapConfig
 import com.example.irishhike.model.Breadcrumb
 import com.example.irishhike.model.Route
-import com.example.irishhike.ui.map.MapCamera
-import com.example.irishhike.ui.map.MapLayerDrawers.drawGridlinesLayer
-import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
+import com.example.irishhike.model.Waypoint
+import com.example.irishhike.model.Leg
+import com.example.irishhike.ui.map.MapLayerDrawers
 import com.example.irishhike.ui.map.MetricBounds
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
-import kotlin.math.hypot
 
 object RouteReportExporter {
 
     private const val TAG = "RouteReportExporter"
 
     /**
-     * Exports a compact, highly space-efficient A4 Landscape PDF Route Card in the ROUTE DIRECTORY.
+     * Exports an A4 Landscape PDF Route Card with an appended map page.
+     */
+    /**
+     * Exports a compact A4 Landscape PDF Route Card.
+     * Driven by route.legs so repeat waypoints on return journeys, loops,
+     * and figure-eights are rendered in full sequential order.
      */
     fun exportRouteCardPdf(
         context: Context,
@@ -59,11 +60,31 @@ object RouteReportExporter {
             style = Paint.Style.FILL
         }
 
-        val waypoints = route.waypoints
-        val rowsPerPage = 27
-        val totalPages = ((waypoints.size - 1) / rowsPerPage) + 1
+        // 1. Build the ordered route card rows from route.legs
+        // Each entry is: (Current Landmark, Outgoing Leg leading to the next stop)
+        data class RouteCardStop(
+            val stopIndex: Int,
+            val waypoint: Waypoint,
+            val outgoingLeg: Leg?
+        )
 
-        var currentWpIndex = 0
+        val routeStops = mutableListOf<RouteCardStop>()
+        if (route.legs.isNotEmpty()) {
+            // Legs 1..N: the start of each leg, followed by that leg's travel details
+            route.legs.forEachIndexed { i, leg ->
+                routeStops.add(RouteCardStop(i + 1, leg.start, leg))
+            }
+            // Final destination row: the target of the last leg (Finish)
+            routeStops.add(RouteCardStop(routeStops.size + 1, route.legs.last().target, null))
+        } else {
+            // Fallback for single-waypoint routes
+            routeStops.add(RouteCardStop(1, route.waypoints.first(), null))
+        }
+
+        val rowsPerPage = 27
+        val totalPages = ((routeStops.size - 1) / rowsPerPage) + 1
+
+        var currentStopIndex = 0
         var cumulativeMinutes = 0.0
 
         for (pageNum in 1..totalPages) {
@@ -89,16 +110,16 @@ object RouteReportExporter {
             val startY = 54f
             val rowHeight = 16f
             val colX = floatArrayOf(
-                30f,  // Waypoint Name
-                130f, // East
-                185f, // North
-                240f, // Alt
-                275f, // Bearing
-                315f, // Dist
-                360f, // Leg Time
-                400f, // Cumul Time
-                445f, // Notes / Comments
-                812f  // Right Edge
+                30f,  // 0: Waypoint Name
+                130f, // 1: East
+                185f, // 2: North
+                240f, // 3: Alt
+                275f, // 4: Bearing
+                315f, // 5: Dist
+                360f, // 6: Time
+                400f, // 7: Cumul
+                445f, // 8: Notes / Comments
+                812f  // 9: Right Edge
             )
 
             // Header Background & Borders
@@ -122,37 +143,33 @@ object RouteReportExporter {
             var y = startY + 18f
             var pageRowCount = 0
 
-            while (currentWpIndex < waypoints.size && pageRowCount < rowsPerPage) {
-                val wp = waypoints[currentWpIndex]
-                val nextWp = waypoints.getOrNull(currentWpIndex + 1)
+            while (currentStopIndex < routeStops.size && pageRowCount < rowsPerPage) {
+                val stop = routeStops[currentStopIndex]
+                val wp = stop.waypoint
+                val leg = stop.outgoingLeg
 
                 val localE = ((wp.x % 100000.0).toInt().let { if (it < 0) it + 100000 else it }).toString().padStart(5, '0')
                 val localN = ((wp.y % 100000.0).toInt().let { if (it < 0) it + 100000 else it }).toString().padStart(5, '0')
 
-                val legBearing = nextWp?.let { wp.bearingTo(it) }
-                val legDistM = nextWp?.let { wp.distanceTo(it) }
-
-                val legTimeMin = if (nextWp != null && legDistM != null) {
-                    val distKm = legDistM / 1000.0
-                    val climbM = (nextWp.altitude - wp.altitude).coerceAtLeast(0.0)
-                    (distKm * hikeConfig.paceMinPerKm) + (climbM / 10.0 * hikeConfig.ascentMinPer10m)
-                } else null
-
-                if (legTimeMin != null) {
-                    cumulativeMinutes += legTimeMin
-                }
-
                 val rowBaseline = y + 11.5f
                 textPaint.textSize = 8f
-                canvas.drawText("${currentWpIndex + 1}. ${wp.name}", colX[0] + 4f, rowBaseline, textPaint)
+                canvas.drawText("${stop.stopIndex}. ${wp.name}", colX[0] + 4f, rowBaseline, textPaint)
                 canvas.drawText(localE, colX[1] + 4f, rowBaseline, textPaint)
                 canvas.drawText(localN, colX[2] + 4f, rowBaseline, textPaint)
                 canvas.drawText("%.0fm".format(wp.altitude), colX[3] + 4f, rowBaseline, textPaint)
 
-                if (legBearing != null && legDistM != null && legTimeMin != null) {
+                if (leg != null) {
+                    val legBearing = leg.start.bearingTo(leg.target)
+                    val legDistM = leg.distanceMeters
+                    val distKm = legDistM / 1000.0
+                    val climbM = (leg.target.altitude - leg.start.altitude).coerceAtLeast(0.0)
+                    val legTimeMin = (distKm * hikeConfig.paceMinPerKm) + (climbM / 10.0 * hikeConfig.ascentMinPer10m)
+
+                    cumulativeMinutes += legTimeMin
+
                     canvas.drawText("%03.0f°".format(legBearing), colX[4] + 4f, rowBaseline, textPaint)
                     canvas.drawText(
-                        if (legDistM >= 1000) "%.2fkm".format(legDistM / 1000.0) else "%.0fm".format(legDistM),
+                        if (legDistM >= 1000) "%.2fkm".format(distKm) else "%.0fm".format(legDistM),
                         colX[5] + 4f, rowBaseline, textPaint
                     )
                     canvas.drawText("%.0fm".format(legTimeMin), colX[6] + 4f, rowBaseline, textPaint)
@@ -160,29 +177,33 @@ object RouteReportExporter {
                     val cumulH = (cumulativeMinutes / 60).toInt()
                     val cumulM = (cumulativeMinutes % 60).toInt()
                     canvas.drawText("%02d:%02d".format(cumulH, cumulM), colX[7] + 4f, rowBaseline, textPaint)
-                } else {
-                    canvas.drawText("Finish", colX[4] + 4f, rowBaseline, textPaint)
-                }
 
-                val commentText = wp.description.ifEmpty { wp.legDescription ?: "" }
-                if (commentText.isNotEmpty()) {
-                    val maxCommentWidth = colX[9] - colX[8] - 8f
-                    val truncatedComment = if (textPaint.measureText(commentText) > maxCommentWidth) {
-                        var truncated = commentText
-                        while (truncated.isNotEmpty() && textPaint.measureText("$truncated…") > maxCommentWidth) {
-                            truncated = truncated.dropLast(1)
+                    // Prefer leg-specific description (directions for this direction of travel)
+                    val commentText = leg.legDescription?.ifBlank { wp.description } ?: wp.description
+                    if (commentText.isNotEmpty()) {
+                        val maxCommentWidth = colX[9] - colX[8] - 8f
+                        val truncatedComment = if (textPaint.measureText(commentText) > maxCommentWidth) {
+                            var truncated = commentText
+                            while (truncated.isNotEmpty() && textPaint.measureText("$truncated…") > maxCommentWidth) {
+                                truncated = truncated.dropLast(1)
+                            }
+                            "$truncated…"
+                        } else {
+                            commentText
                         }
-                        "$truncated…"
-                    } else {
-                        commentText
+                        canvas.drawText(truncatedComment, colX[8] + 4f, rowBaseline, textPaint)
                     }
-                    canvas.drawText(truncatedComment, colX[8] + 4f, rowBaseline, textPaint)
+                } else {
+                    // Final Destination of the hike
+                    canvas.drawText("Finish", colX[4] + 4f, rowBaseline, textPaint)
+                    val commentText = wp.description.ifEmpty { "Route complete" }
+                    canvas.drawText(commentText, colX[8] + 4f, rowBaseline, textPaint)
                 }
 
                 y += rowHeight
                 canvas.drawLine(colX[0], y, colX.last(), y, linePaint)
 
-                currentWpIndex++
+                currentStopIndex++
                 pageRowCount++
             }
 
@@ -193,7 +214,7 @@ object RouteReportExporter {
             pdfDoc.finishPage(page)
         }
 
-        // --- Appended Route Map Page ---
+        // Appended Route Map Page (rendered via unified MapLayerDrawers)
         val mapBitmap = exportRouteMapImageBitmap(context, route, mapConfig, hikeConfig)
         if (mapBitmap != null) {
             val isLandscapeMap = mapBitmap.width >= mapBitmap.height
@@ -235,7 +256,7 @@ object RouteReportExporter {
     }
 
     /**
-     * Exports a map image of the route waypoints in the ROUTE DIRECTORY.
+     * Exports a route map PNG in the route directory.
      */
     fun exportRouteMapImage(
         context: Context,
@@ -279,241 +300,27 @@ object RouteReportExporter {
         val spanX = maxX - minX
         val spanY = maxY - minY
         val isLandscape = spanX >= spanY
-
         val imgWidth = if (isLandscape) 1920 else 1200
         val imgHeight = if (isLandscape) 1200 else 1920
 
         val padding = maxOf(400.0, maxOf(spanX, spanY) * 0.15)
         val bounds = MetricBounds(minX - padding, maxX + padding, minY - padding, maxY + padding)
 
-        val bitmap = Bitmap.createBitmap(imgWidth, imgHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-
-        val camera = MapCamera(
-            widthPx = imgWidth.toFloat(),
-            heightPx = imgHeight.toFloat(),
-            zoomScale = 1f,
-            panOffset = androidx.compose.ui.geometry.Offset.Zero,
-            isLegView = false,
-            baseBounds = bounds
+        return MapLayerDrawers.renderMapBitmap(
+            context = context,
+            imgWidth = imgWidth,
+            imgHeight = imgHeight,
+            bounds = bounds,
+            route = route,
+            breadcrumbs = emptyList(),
+            mapConfig = mapConfig,
+            hikeConfig = hikeConfig,
+            isDarkBackground = false
         )
-
-        canvas.drawColor(android.graphics.Color.WHITE)
-
-        if (mapConfig.showOsmBackground) {
-            val sharedTilePaint = Paint().apply { isAntiAlias = true; isFilterBitmap = true }
-            val sharedPolyMatrix = android.graphics.Matrix()
-            val sharedSrcPoly = floatArrayOf(0f, 0f, 256f, 0f, 256f, 256f, 0f, 256f)
-            val sharedDstPoly = FloatArray(8)
-
-            val autoZoom = kotlin.math.round(kotlin.math.log2(93113.0 * camera.currentScale)).toInt().coerceIn(8, 17)
-            val tiles = OsmTileManager.getTilesForArea(bounds.minX, bounds.maxX, bounds.minY, bounds.maxY, autoZoom.coerceAtMost(14))
-
-            for (tile in tiles) {
-                val nw = camera.toScreenOffset(tile.nwMetric.x, tile.nwMetric.y)
-                val ne = camera.toScreenOffset(tile.neMetric.x, tile.neMetric.y)
-                val se = camera.toScreenOffset(tile.seMetric.x, tile.seMetric.y)
-                val sw = camera.toScreenOffset(tile.swMetric.x, tile.swMetric.y)
-
-                sharedDstPoly[0] = nw.x; sharedDstPoly[1] = nw.y
-                sharedDstPoly[2] = ne.x; sharedDstPoly[3] = ne.y
-                sharedDstPoly[4] = se.x; sharedDstPoly[5] = se.y
-                sharedDstPoly[6] = sw.x; sharedDstPoly[7] = sw.y
-
-                sharedPolyMatrix.reset()
-                if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {
-                    val tileBmp = OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY)
-                    if (tileBmp != null) {
-                        canvas.save()
-                        canvas.concat(sharedPolyMatrix)
-                        canvas.drawBitmap(tileBmp.asAndroidBitmap(), 0f, 0f, sharedTilePaint)
-                        canvas.restore()
-                    }
-                }
-            }
-        }
-
-        if (mapConfig.show1kmGrid || mapConfig.show100mGrid) {
-            val gridPaintMajor = Paint().apply {
-                color = android.graphics.Color.parseColor("#0284C7")
-                alpha = (0.75f * 255).toInt()
-                strokeWidth = 2f
-                isAntiAlias = true
-            }
-            val gridPaintMinor = Paint().apply {
-                color = android.graphics.Color.parseColor("#38BDF8")
-                alpha = (0.35f * 255).toInt()
-                strokeWidth = 1f
-                isAntiAlias = true
-            }
-
-            if (mapConfig.show100mGrid) {
-                val startMinorX = (kotlin.math.floor(bounds.minX / 100.0) * 100.0).toInt()
-                val endMinorX = (kotlin.math.ceil(bounds.maxX / 100.0) * 100.0).toInt()
-                for (xM in startMinorX..endMinorX step 100) {
-                    if (xM % 1000 == 0) continue
-                    val p1 = camera.toScreenOffset(xM.toDouble(), bounds.minY)
-                    val p2 = camera.toScreenOffset(xM.toDouble(), bounds.maxY)
-                    canvas.drawLine(p1.x, p1.y, p2.x, p2.y, gridPaintMinor)
-                }
-
-                val startMinorY = (kotlin.math.floor(bounds.minY / 100.0) * 100.0).toInt()
-                val endMinorY = (kotlin.math.ceil(bounds.maxY / 100.0) * 100.0).toInt()
-                for (yM in startMinorY..endMinorY step 100) {
-                    if (yM % 1000 == 0) continue
-                    val p1 = camera.toScreenOffset(bounds.minX, yM.toDouble())
-                    val p2 = camera.toScreenOffset(bounds.maxX, yM.toDouble())
-                    canvas.drawLine(p1.x, p1.y, p2.x, p2.y, gridPaintMinor)
-                }
-            }
-
-            if (mapConfig.show1kmGrid) {
-                val gridTextPaint = Paint().apply {
-                    color = android.graphics.Color.parseColor("#0369A1")
-                    textSize = 16f
-                    isFakeBoldText = true
-                    isAntiAlias = true
-                }
-                val textBgPaint = Paint().apply {
-                    color = android.graphics.Color.WHITE
-                    alpha = (0.85f * 255).toInt()
-                    style = Paint.Style.FILL
-                    isAntiAlias = true
-                }
-
-                val startMajorX = (kotlin.math.floor(bounds.minX / 1000.0) * 1000.0).toInt()
-                val endMajorX = (kotlin.math.ceil(bounds.maxX / 1000.0) * 1000.0).toInt()
-
-                data class GridLineX(val xM: Int, val screenX: Float)
-                val visibleXLines = mutableListOf<GridLineX>()
-
-                for (xM in startMajorX..endMajorX step 1000) {
-                    val p1 = camera.toScreenOffset(xM.toDouble(), bounds.minY)
-                    val p2 = camera.toScreenOffset(xM.toDouble(), bounds.maxY)
-                    canvas.drawLine(p1.x, p1.y, p2.x, p2.y, gridPaintMajor)
-                    if (p1.x in 10f..(imgWidth.toFloat() - 10f)) {
-                        visibleXLines.add(GridLineX(xM, p1.x))
-                    }
-                }
-
-                val leftmostXLine = visibleXLines.minByOrNull { it.screenX }
-                val leftmostScreenX = leftmostXLine?.screenX ?: 40f
-
-                val bottomY = (bounds.let {
-                    val bottomPt = camera.toScreenOffset(bounds.minX, bounds.minY)
-                    bottomPt.y
-                }).coerceIn(100f, imgHeight.toFloat() - 25f)
-
-                for (line in visibleXLines) {
-                    val kmVal = kotlin.math.abs((line.xM / 1000) % 100)
-                    val labelStr = "%02d".format(kmVal)
-                    val textWidth = gridTextPaint.measureText(labelStr)
-                    val labelX = line.screenX - (textWidth / 2f)
-                    val labelY = bottomY + 18f
-
-                    canvas.drawRect(labelX - 3f, labelY - 14f, labelX + textWidth + 3f, labelY + 4f, textBgPaint)
-                    canvas.drawText(labelStr, labelX, labelY, gridTextPaint)
-                }
-
-                val startMajorY = (kotlin.math.floor(bounds.minY / 1000.0) * 1000.0).toInt()
-                val endMajorY = (kotlin.math.ceil(bounds.maxY / 1000.0) * 1000.0).toInt()
-
-                data class GridLineY(val yM: Int, val screenY: Float)
-                val visibleYLines = mutableListOf<GridLineY>()
-
-                for (yM in startMajorY..endMajorY step 1000) {
-                    val p1 = camera.toScreenOffset(bounds.minX, yM.toDouble())
-                    val p2 = camera.toScreenOffset(bounds.maxX, yM.toDouble())
-                    canvas.drawLine(p1.x, p1.y, p2.x, p2.y, gridPaintMajor)
-                    if (p1.y in 20f..(imgHeight.toFloat() - 20f)) {
-                        visibleYLines.add(GridLineY(yM, p1.y))
-                    }
-                }
-
-                for (line in visibleYLines) {
-                    val kmVal = kotlin.math.abs((line.yM / 1000) % 100)
-                    val labelStr = "%02d".format(kmVal)
-                    val textWidth = gridTextPaint.measureText(labelStr)
-                    val labelX = leftmostScreenX - textWidth - 10f
-                    val labelY = line.screenY - 6f
-
-                    canvas.drawRect(labelX - 3f, labelY - 14f, labelX + textWidth + 3f, labelY + 4f, textBgPaint)
-                    canvas.drawText(labelStr, labelX, labelY, gridTextPaint)
-                }
-            }
-        }
-
-        val legPaint = Paint().apply {
-            color = android.graphics.Color.parseColor("#10B981")
-            strokeWidth = 6f
-            style = Paint.Style.STROKE
-            isAntiAlias = true
-        }
-
-        for (i in 0 until route.waypoints.size - 1) {
-            val p1 = camera.toScreenOffset(route.waypoints[i].x, route.waypoints[i].y)
-            val p2 = camera.toScreenOffset(route.waypoints[i + 1].x, route.waypoints[i + 1].y)
-            canvas.drawLine(p1.x, p1.y, p2.x, p2.y, legPaint)
-        }
-
-        if (mapConfig.showWaypoints) {
-            val wpBgPaint = Paint().apply { color = android.graphics.Color.WHITE; style = Paint.Style.FILL; isAntiAlias = true }
-            val wpDotPaint = Paint().apply { color = android.graphics.Color.parseColor("#0284C7"); style = Paint.Style.FILL; isAntiAlias = true }
-            val wpTextPaint = Paint().apply {
-                color = android.graphics.Color.WHITE
-                textSize = 24f
-                textAlign = Paint.Align.CENTER
-                isFakeBoldText = true
-                isAntiAlias = true
-            }
-            val labelPaint = Paint().apply {
-                color = android.graphics.Color.WHITE
-                textSize = 20f
-                isFakeBoldText = true
-                isAntiAlias = true
-                setShadowLayer(4f, 1f, 1f, android.graphics.Color.BLACK)
-            }
-
-            val cumulativeTimesMin = DoubleArray(route.waypoints.size)
-            cumulativeTimesMin[0] = 0.0
-            for (i in 0 until route.waypoints.size - 1) {
-                val w1 = route.waypoints[i]
-                val w2 = route.waypoints[i + 1]
-                val dM = w1.distanceTo(w2)
-                val cM = (w2.altitude - w1.altitude).coerceAtLeast(0.0)
-                val legM = (dM / 1000.0 * hikeConfig.paceMinPerKm) + (cM / 10.0 * hikeConfig.ascentMinPer10m)
-                cumulativeTimesMin[i + 1] = cumulativeTimesMin[i] + legM
-            }
-
-            route.waypoints.forEachIndexed { idx, wp ->
-                val pt = camera.toScreenOffset(wp.x, wp.y)
-                canvas.drawCircle(pt.x, pt.y, 22f, wpBgPaint)
-                canvas.drawCircle(pt.x, pt.y, 19f, wpDotPaint)
-                canvas.drawText("${idx + 1}", pt.x, pt.y + 8f, wpTextPaint)
-
-                val labelParts = mutableListOf<String>()
-                if (mapConfig.showWaypointNames) labelParts.add(wp.name)
-                if (mapConfig.showWaypointHeights) labelParts.add("%.0fm".format(wp.altitude))
-
-                if (mapConfig.showWaypointTimes) {
-                    val totalMin = cumulativeTimesMin[idx]
-                    val h = (totalMin / 60).toInt()
-                    val m = (totalMin % 60).toInt()
-                    labelParts.add("⏱ %02d:%02d".format(h, m))
-                }
-
-                val fullLabel = labelParts.joinToString(" • ")
-                if (fullLabel.isNotEmpty()) {
-                    canvas.drawText(fullLabel, pt.x + 28f, pt.y + 6f, labelPaint)
-                }
-            }
-        }
-
-        return bitmap
     }
 
     /**
-     * Exports a high-resolution image of the recorded breadcrumb track inside the BREADCRUMBS SUBDIRECTORY.
+     * Exports a high-res track map PNG in the breadcrumbs subdirectory.
      */
     fun exportTrackImage(
         context: Context,
@@ -550,136 +357,24 @@ object RouteReportExporter {
         val spanX = (maxX - minX).coerceAtLeast(100.0)
         val spanY = (maxY - minY).coerceAtLeast(100.0)
         val isLandscape = spanX >= spanY
-
         val imgWidth = if (isLandscape) 1920 else 1200
         val imgHeight = if (isLandscape) 1200 else 1920
 
         val padding = maxOf(400.0, maxOf(spanX, spanY) * 0.15)
         val bounds = MetricBounds(minX - padding, maxX + padding, minY - padding, maxY + padding)
 
-        val bitmap = Bitmap.createBitmap(imgWidth, imgHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-
-        val camera = MapCamera(
-            widthPx = imgWidth.toFloat(),
-            heightPx = imgHeight.toFloat(),
-            zoomScale = 1f,
-            panOffset = androidx.compose.ui.geometry.Offset.Zero,
-            isLegView = false,
-            baseBounds = bounds
+        val bitmap = MapLayerDrawers.renderMapBitmap(
+            context = context,
+            imgWidth = imgWidth,
+            imgHeight = imgHeight,
+            bounds = bounds,
+            route = route,
+            breadcrumbs = breadcrumbs,
+            mapConfig = mapConfig,
+            breadcrumbConfig = breadcrumbConfig,
+            waypointArrivalTimes = waypointArrivalTimes,
+            isDarkBackground = true
         )
-
-        canvas.drawColor(android.graphics.Color.parseColor("#0F172A"))
-
-        if (mapConfig.showOsmBackground) {
-            val sharedTilePaint = Paint().apply { isAntiAlias = true; isFilterBitmap = true }
-            val sharedPolyMatrix = android.graphics.Matrix()
-            val sharedSrcPoly = floatArrayOf(0f, 0f, 256f, 0f, 256f, 256f, 0f, 256f)
-            val sharedDstPoly = FloatArray(8)
-
-            val autoZoom = kotlin.math.round(kotlin.math.log2(93113.0 * camera.currentScale)).toInt().coerceIn(8, 17)
-            val tiles = OsmTileManager.getTilesForArea(bounds.minX, bounds.maxX, bounds.minY, bounds.maxY, autoZoom.coerceAtMost(14))
-
-            for (tile in tiles) {
-                val nw = camera.toScreenOffset(tile.nwMetric.x, tile.nwMetric.y)
-                val ne = camera.toScreenOffset(tile.neMetric.x, tile.neMetric.y)
-                val se = camera.toScreenOffset(tile.seMetric.x, tile.seMetric.y)
-                val sw = camera.toScreenOffset(tile.swMetric.x, tile.swMetric.y)
-
-                sharedDstPoly[0] = nw.x; sharedDstPoly[1] = nw.y
-                sharedDstPoly[2] = ne.x; sharedDstPoly[3] = ne.y
-                sharedDstPoly[4] = se.x; sharedDstPoly[5] = se.y
-                sharedDstPoly[6] = sw.x; sharedDstPoly[7] = sw.y
-
-                sharedPolyMatrix.reset()
-                if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {
-                    val tileBmp = OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY)
-                    if (tileBmp != null) {
-                        canvas.save()
-                        canvas.concat(sharedPolyMatrix)
-                        canvas.drawBitmap(tileBmp.asAndroidBitmap(), 0f, 0f, sharedTilePaint)
-                        canvas.restore()
-                    }
-                }
-            }
-        }
-
-        if (route != null) {
-            val routePaint = Paint().apply {
-                color = android.graphics.Color.parseColor("#38BDF8")
-                strokeWidth = 4f
-                style = Paint.Style.STROKE
-                isAntiAlias = true
-            }
-            for (i in 0 until route.waypoints.size - 1) {
-                val p1 = camera.toScreenOffset(route.waypoints[i].x, route.waypoints[i].y)
-                val p2 = camera.toScreenOffset(route.waypoints[i + 1].x, route.waypoints[i + 1].y)
-                canvas.drawLine(p1.x, p1.y, p2.x, p2.y, routePaint)
-            }
-        }
-
-        val bcLinePaint = Paint().apply {
-            color = android.graphics.Color.parseColor("#EF4444")
-            strokeWidth = 3f
-            style = Paint.Style.STROKE
-            isAntiAlias = true
-        }
-        val bcDotPaint = Paint().apply {
-            color = android.graphics.Color.parseColor("#EF4444")
-            style = Paint.Style.FILL
-            isAntiAlias = true
-        }
-
-        for (i in 1 until breadcrumbs.size) {
-            val p1 = camera.toScreenOffset(breadcrumbs[i - 1].location.x, breadcrumbs[i - 1].location.y)
-            val p2 = camera.toScreenOffset(breadcrumbs[i].location.x, breadcrumbs[i].location.y)
-            canvas.drawLine(p1.x, p1.y, p2.x, p2.y, bcLinePaint)
-            canvas.drawCircle(p2.x, p2.y, 4f, bcDotPaint)
-        }
-
-        if (mapConfig.showWaypoints && route != null) {
-            val wpBgPaint = Paint().apply { color = android.graphics.Color.WHITE; style = Paint.Style.FILL; isAntiAlias = true }
-            val wpDotPaint = Paint().apply { color = android.graphics.Color.parseColor("#0284C7"); style = Paint.Style.FILL; isAntiAlias = true }
-            val wpTextPaint = Paint().apply {
-                color = android.graphics.Color.WHITE
-                textSize = 24f
-                textAlign = Paint.Align.CENTER
-                isFakeBoldText = true
-                isAntiAlias = true
-            }
-            val labelPaint = Paint().apply {
-                color = android.graphics.Color.WHITE
-                textSize = 20f
-                isFakeBoldText = true
-                isAntiAlias = true
-                setShadowLayer(4f, 1f, 1f, android.graphics.Color.BLACK)
-            }
-            val timeFormatter = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
-
-            route.waypoints.forEachIndexed { idx, wp ->
-                val pt = camera.toScreenOffset(wp.x, wp.y)
-                canvas.drawCircle(pt.x, pt.y, 22f, wpBgPaint)
-                canvas.drawCircle(pt.x, pt.y, 19f, wpDotPaint)
-                canvas.drawText("${idx + 1}", pt.x, pt.y + 8f, wpTextPaint)
-
-                val labelParts = mutableListOf<String>()
-                if (mapConfig.showWaypointNames) labelParts.add(wp.name)
-                if (mapConfig.showWaypointHeights) labelParts.add("%.0fm".format(wp.altitude))
-
-                if (mapConfig.showWaypointTimes) {
-                    val wpKey = "${wp.x.toInt()}_${wp.y.toInt()}"
-                    val arrivalTimeMs = waypointArrivalTimes[wpKey] ?: waypointArrivalTimes[wp.name]
-                    if (arrivalTimeMs != null && arrivalTimeMs > 0L) {
-                        labelParts.add("⏱ ${timeFormatter.format(java.util.Date(arrivalTimeMs))}")
-                    }
-                }
-
-                val fullLabel = labelParts.joinToString(" • ")
-                if (fullLabel.isNotEmpty()) {
-                    canvas.drawText(fullLabel, pt.x + 28f, pt.y + 6f, labelPaint)
-                }
-            }
-        }
 
         return try {
             FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) }

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -40,6 +41,7 @@ fun ControlPanel(
     onStepForwardPlayback: () -> Unit,
     onSpeedSelected: (Double) -> Unit,
     onExportTrackImage: (() -> Unit)? = null,
+    onClosePlayback: (() -> Unit)? = null, // <-- Added close callback
     modifier: Modifier = Modifier
 ) {
     val speedOptions = listOf(
@@ -65,7 +67,7 @@ fun ControlPanel(
                 .fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Line 1: Progress, speed chips, and optional track image export
+            // Line 1: Progress, speed chips, and close button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -85,9 +87,18 @@ fun ControlPanel(
                     if (onExportTrackImage != null) {
                         IconButton(
                             onClick = onExportTrackImage,
-                            modifier = Modifier.padding(end = 4.dp)
+                            modifier = Modifier.size(26.dp)
                         ) {
-                            Text("📷", fontSize = 14.sp)
+                            Text("📷", fontSize = 13.sp)
+                        }
+                    }
+
+                    if (onClosePlayback != null) {
+                        IconButton(
+                            onClick = onClosePlayback,
+                            modifier = Modifier.size(26.dp)
+                        ) {
+                            Text("✕", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
                         }
                     }
 
@@ -180,7 +191,7 @@ fun ControlPanel(
                     modifier = Modifier.defaultMinSize(minWidth = 64.dp, minHeight = 28.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF757575))
                 ) {
-                    Text("⏹ Stop", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                    Text("⏹ Reset", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                 }
             }
         }

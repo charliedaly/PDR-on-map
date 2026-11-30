@@ -75,6 +75,23 @@ private fun loadIrishGridOffsetsInternal(context: Context, fileName: String = "i
     }
 }
 
+/**
+ * Validates whether a string is a valid Irish Grid Reference.
+ * Formats supported (with or without spaces):
+ *   6-figure:  A ddd ddd     (e.g., V 862 874 - 100m precision)
+ *   8-figure:  A dddd dddd   (e.g., V 8625 8742 - 10m precision)
+ *   10-figure: A ddddd ddddd (e.g., V 86250 87420 - 1m precision)
+ * Note: 'I' is not used in the 25-letter Irish National Grid.
+ */
+fun isValidIrishGridRef(ref: String): Boolean {
+    val clean = ref.trim().uppercase().replace(Regex("\\s+"), "")
+    if (clean.length !in listOf(7, 9, 11)) return false
+    val letter = clean[0]
+    if (letter !in 'A'..'Z' || letter == 'I') return false
+    val digits = clean.substring(1)
+    return digits.all { it.isDigit() }
+}
+
 // --- Internal Irish Grid Converter ---
 
 private object IrishGridConverter {

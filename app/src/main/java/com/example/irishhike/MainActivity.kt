@@ -48,8 +48,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.example.irishhike.repository.HikeRepository
+import com.example.irishhike.model.Location
+import com.example.irishhike.hike.AppState
 import com.example.irishhike.ui.ControlPanel
 import com.example.irishhike.ui.HikeNavigationPanel
 import com.example.irishhike.ui.HikeViewModel
@@ -58,6 +61,8 @@ import com.example.irishhike.ui.NavigationMessagePanel
 import com.example.irishhike.ui.RouteEditorScreen
 import com.example.irishhike.ui.TelemetryDashboard
 import com.example.irishhike.ui.WaypointViewScreen
+import com.example.irishhike.ui.FreeTrackInfoBar
+import com.example.irishhike.ui.NewRouteSetupDialog
 import com.example.irishhike.ui.theme.PDRWithEKFTestTheme
 import com.example.irishhike.util.RouteReportExporter
 import kotlinx.coroutines.Dispatchers
@@ -201,6 +206,7 @@ fun MainDiagnosticScreen(
     onRequestPermissionsAndStart: () -> Unit,
     onStopTracking: () -> Unit
 ) {
+    val appState by viewModel.appState.collectAsState()
     val ekfState by viewModel.ekfState.collectAsState()
     val isTracking by viewModel.isTracking.collectAsState()
     val breadcrumbs by viewModel.breadcrumbs.collectAsState()
@@ -223,10 +229,10 @@ fun MainDiagnosticScreen(
 
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    var showRouteEditor by remember { mutableStateOf(false) }
     var showWaypointView by remember { mutableStateOf(false) }
     var showSaveBreadcrumbsDialog by remember { mutableStateOf(false) }
     var showMainMenu by remember { mutableStateOf(false) }
+    var showNewRouteDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(navigationMessages) {
         if (navigationMessages.any { it.text.contains("Hike completed", ignoreCase = true) }) {
@@ -257,7 +263,7 @@ fun MainDiagnosticScreen(
             waypointArrivalTimes = waypointArrivalTimes,
             onEditRoute = {
                 showWaypointView = false
-                showRouteEditor = true
+                viewModel.setEditingRoute(true)
             },
             onExportPdf = {
                 activeRoute?.let { route ->
@@ -275,7 +281,7 @@ fun MainDiagnosticScreen(
             },
             onBack = { showWaypointView = false }
         )
-    } else if (showRouteEditor) {
+    } else if (appState == AppState.EDITING_ROUTE) {
         RouteEditorScreen(
             initialRoute = activeRoute,
             mapConfig = mapConfig,
@@ -283,7 +289,7 @@ fun MainDiagnosticScreen(
                 viewModel.saveEditedRoute(context, activeRoute?.name ?: "Edited Route", route = newRoute)
             },
             onBack = {
-                showRouteEditor = false
+                viewModel.setEditingRoute(false)
             }
         )
     } else {
@@ -292,26 +298,72 @@ fun MainDiagnosticScreen(
                 TopAppBar(
                     title = {
                         Column {
-                            if (activeRoute == null) {
-                                Text(
-                                    text = "Irish Hike Navigation",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            } else {
-                                val route = activeRoute!!
-                                val lengthKm = route.totalLengthMeters / 1000.0
-                                Text(
-                                    text = route.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
-                                Text(
-                                    text = "${route.numLegs} Legs • %.2f km".format(lengthKm),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                                )
+                            when (appState) {
+                                AppState.EXPLORING_MAP -> {
+                                    Text(
+                                        text = "Irish Hike Navigation",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Exploring Map",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                                AppState.ROUTE_SELECTED -> {
+                                    val route = activeRoute!!
+                                    Text(
+                                        text = route.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "${route.numLegs} Legs • %.2f km • Tap ▶ to Start Hike".format(route.totalLengthMeters / 1000.0),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF34D399)
+                                    )
+                                }
+                                AppState.ACTIVE_HIKE -> {
+                                    val route = activeRoute!!
+                                    Text(
+                                        text = route.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "Active Hike • Leg ${currentLegIndex + 1} of ${route.numLegs}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFFFD700)
+                                    )
+                                }
+                                AppState.RECORDING_TRACK -> {
+                                    Text(
+                                        text = "Free Track Recording",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Recording without route guidance",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFEF4444)
+                                    )
+                                }
+                                AppState.PLAYING_BACK -> {
+                                    Text(
+                                        text = "Track Playback",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "${playbackProgress.currentIndex} / ${playbackProgress.totalEvents} events",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF38BDF8)
+                                    )
+                                }
+                                AppState.EDITING_ROUTE -> {}
                             }
                         }
                     },
@@ -335,10 +387,18 @@ fun MainDiagnosticScreen(
                                     text = { Text("Create Route") },
                                     onClick = {
                                         showMainMenu = false
-                                        viewModel.startNewRouteCreation()
-                                        showRouteEditor = true
+                                        showNewRouteDialog = true // Opens dialog
                                     }
                                 )
+                                if (activeRoute != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Clear Active Route") },
+                                        onClick = {
+                                            showMainMenu = false
+                                            viewModel.clearActiveRoute()
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Load Track (Playback)") },
                                     onClick = {
@@ -363,21 +423,35 @@ fun MainDiagnosticScreen(
                     .padding(horizontal = 6.dp, vertical = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                HikeNavigationPanel(
-                    activeRoute = activeRoute,
-                    activeLeg = activeLeg,
-                    activeEkfState = ekfState,
-                    currentLegIndex = currentLegIndex,
-                    onPrevLeg = { viewModel.goToPreviousLeg() },
-                    onNextLeg = { viewModel.goToNextLeg() },
-                    onOpenWaypointView = { showWaypointView = true }
-                )
+                // STATE-DRIVEN TOP VIEWPORT
+                when (appState) {
+                    AppState.ROUTE_SELECTED, AppState.ACTIVE_HIKE -> {
+                        HikeNavigationPanel(
+                            activeRoute = activeRoute,
+                            activeLeg = activeLeg,
+                            activeEkfState = ekfState,
+                            currentLegIndex = currentLegIndex,
+                            onPrevLeg = { viewModel.goToPreviousLeg() },
+                            onNextLeg = { viewModel.goToNextLeg() },
+                            onOpenWaypointView = { showWaypointView = true }
+                        )
+                    }
+                    AppState.RECORDING_TRACK -> {
+                        FreeTrackInfoBar(
+                            activeEkfState = ekfState,
+                            breadcrumbs = breadcrumbs
+                        )
+                    }
+                    AppState.EXPLORING_MAP, AppState.PLAYING_BACK, AppState.EDITING_ROUTE -> {
+                        // Completely hidden: giving 100% of the screen height to the map
+                    }
+                }
 
                 if (mapConfig.showTelemetryViewport) {
                     TelemetryDashboard(ekfState = ekfState)
                 }
 
-                if (hikeConfig.showAudioMessages) {
+                if (hikeConfig.showAudioMessages && appState == AppState.ACTIVE_HIKE) {
                     NavigationMessagePanel(messages = navigationMessages)
                 }
 
@@ -385,6 +459,7 @@ fun MainDiagnosticScreen(
                     route = activeRoute,
                     breadcrumbs = breadcrumbs,
                     activeEkfState = ekfState,
+                    appState = appState,
                     isTracking = isTracking,
                     isPlaybackActive = (isPlaybackPlaying || isPlaybackPaused),
                     playbackTimestampMs = playbackProgress.currentTimestampMs,
@@ -419,7 +494,7 @@ fun MainDiagnosticScreen(
                         .weight(1f)
                 )
 
-                if (playbackEvents.isNotEmpty()) {
+                if (playbackEvents.isNotEmpty() && appState == AppState.PLAYING_BACK) {
                     ControlPanel(
                         isPlaybackPlaying = isPlaybackPlaying,
                         isPlaybackPaused = isPlaybackPaused,
@@ -432,6 +507,7 @@ fun MainDiagnosticScreen(
                         onStepBackPlayback = { viewModel.stepBackPlayback() },
                         onStepForwardPlayback = { viewModel.stepForwardPlayback() },
                         onSpeedSelected = { speed -> viewModel.setPlaybackSpeed(speed) },
+                        onClosePlayback = { viewModel.clearPlayback() }, // <-- Closes playback
                         onExportTrackImage = {
                             coroutineScope.launch(Dispatchers.IO) {
                                 val file = RouteReportExporter.exportTrackImage(
@@ -454,6 +530,18 @@ fun MainDiagnosticScreen(
                     )
                 }
             }
+        }
+
+        // DIALOGS
+        if (showNewRouteDialog) {
+            NewRouteSetupDialog(
+                ekfState = ekfState,
+                onDismiss = { showNewRouteDialog = false },
+                onConfirm = { name, startLocation ->
+                    showNewRouteDialog = false
+                    viewModel.createRouteWithStartPoint(name, startLocation)
+                }
+            )
         }
 
         if (showSaveBreadcrumbsDialog) {

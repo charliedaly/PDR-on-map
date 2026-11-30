@@ -85,9 +85,19 @@ Maybe an indicator on other side of zoom to indicate magnification.
 Can zoom out as much as you want, but the area of a route should be limited. (Or if area too large, then download to a much smaller zoom amount.)
 
 ** Nov 27 **
+* It would be good to have a clear state for the app. This would also be used to control the display on the map
+	E.g.
+	1. route selected when a route has been loaded or created and saved. When there is a route, then the waypoint viewport will be displayed (showing only the current leg) and it won't be displayed if noi route is selected.
+	2. hike started. This happens when a route is selected and the record button pressed. The app will record the route, show the progress on the screen, give audio directions to follow the route.
+	3. Recording track. As with hike but no route is selected and no route instructions are given.
+	4. Editing a route. Creating or modifying a route presumably for later use.
+	5. Playing back a track.
+	6. Exploring the map (e.g. browsing the ireland map checking for potential routes)
 * Delete icon on route editing page and also the map image code it generates. (and also the spreadsheet and save option at the bottom (since the icons are already at the top))
 * Fix Sun Dial
 * When a route is loaded, old track data should be cleared. The page should zoom in on only the route.
+
+* Create new route: First waypoint should be selected by choosing somewhere on the ireland map, or by entering an irish grid reference. (In alphanumeric 3+3, 4+4 or 5+5 format). The other ones can be created in the same way.
 ** The track data should save the associated route and when loaded, that route is also loaded.
 * Magnifying glass in the options and can zoom (pixelated) from 1 to 5 (when selected)
 ** In the image of the route + track, the text should be better placed to avoid overwriting existing text.

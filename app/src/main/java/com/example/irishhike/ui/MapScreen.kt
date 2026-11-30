@@ -79,9 +79,15 @@ import com.example.irishhike.model.Location
 import com.example.irishhike.model.Route
 import com.example.irishhike.model.Waypoint
 import com.example.irishhike.ui.map.MapCamera
+import com.example.irishhike.ui.map.MapLayerDrawers
 import com.example.irishhike.ui.map.MapLayerDrawers.drawGridlinesLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawRouteLegsLayer
+import com.example.irishhike.ui.map.MapLayerDrawers.drawBreadcrumbsLayer
+import com.example.irishhike.ui.map.MapLayerDrawers.drawStationaryStopsLayer
+import com.example.irishhike.ui.map.MapLayerDrawers.drawWaypointsLayer
+//import com.example.irishhike.ui.map.MapLayerDrawers.speedAndStrideStats
+//import com.example.irishhike.ui.map.MapLayerDrawers.computeSpeedAndStrideStats
 import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
 import com.example.irishhike.util.OsmTileManager
@@ -110,6 +116,7 @@ fun MapScreen(
     route: Route?,
     breadcrumbs: List<Breadcrumb>,
     activeEkfState: EkfState,
+    appState: com.example.irishhike.hike.AppState = com.example.irishhike.hike.AppState.EXPLORING_MAP,
     isTracking: Boolean = false,
     isPlaybackActive: Boolean = false,
     playbackTimestampMs: Long = 0L,
@@ -192,33 +199,7 @@ fun MapScreen(
     }
 
     val speedAndStrideStats = remember(validBreadcrumbs.size, breadcrumbConfig.colorMode) {
-        if (breadcrumbConfig.colorMode == BreadcrumbColorMode.GPS_PDR || validBreadcrumbs.isEmpty()) {
-            floatArrayOf(0.0f, 2.0f, 0.4f, 1.2f)
-        } else {
-            var minS = Double.MAX_VALUE
-            var maxS = -Double.MAX_VALUE
-            var minSt = Double.MAX_VALUE
-            var maxSt = -Double.MAX_VALUE
-
-            for (i in validBreadcrumbs.indices) {
-                val s = getBreadcrumbSpeed(i, validBreadcrumbs)
-                if (s in 0.1..4.2) {
-                    if (s < minS) minS = s
-                    if (s > maxS) maxS = s
-                }
-
-                val st = getBreadcrumbStride(i, validBreadcrumbs)
-                if (st < minSt) minSt = st
-                if (st > maxSt) maxSt = st
-            }
-
-            val effMinS = if (minS == Double.MAX_VALUE) 0.0 else minS.coerceAtLeast(0.0)
-            val effMaxS = if (maxS <= effMinS) 2.2 else maxS.coerceIn(1.5, 2.8)
-            val effMinSt = if (minSt == Double.MAX_VALUE) 0.45 else minSt.coerceIn(0.40, 0.70)
-            val effMaxSt = if (maxSt <= effMinSt) 1.1 else maxSt.coerceIn(0.80, 1.25)
-
-            floatArrayOf(effMinS.toFloat(), effMaxS.toFloat(), effMinSt.toFloat(), effMaxSt.toFloat())
-        }
+        MapLayerDrawers.computeSpeedAndStrideStats(validBreadcrumbs, breadcrumbConfig.colorMode)
     }
 
     val minSpeed = speedAndStrideStats[0].toDouble()
@@ -227,92 +208,7 @@ fun MapScreen(
     val maxStride = speedAndStrideStats[3].toDouble()
 
     val mergedStationaryStops = remember(validBreadcrumbs.size, breadcrumbConfig.showStationaryStops) {
-        if (!breadcrumbConfig.showStationaryStops || validBreadcrumbs.size < 2) {
-            emptyList<StationaryStop>()
-        } else {
-            val rawStops = mutableListOf<StationaryStop>()
-            var stopStartBc: Breadcrumb? = null
-            var stopLastBc: Breadcrumb? = null
-            var sumX = 0.0
-            var sumY = 0.0
-            var stopPointCount = 0
-
-            for (bc in validBreadcrumbs) {
-                val speed = bc.ekfState?.speedMps?.value ?: 0.0
-                if (speed < 0.3) {
-                    if (stopStartBc == null) {
-                        stopStartBc = bc
-                        sumX = 0.0
-                        sumY = 0.0
-                        stopPointCount = 0
-                    }
-                    stopLastBc = bc
-                    sumX += bc.location.x
-                    sumY += bc.location.y
-                    stopPointCount++
-                } else {
-                    if (stopStartBc != null && stopLastBc != null) {
-                        val durationSec = (stopLastBc.timestampMs - stopStartBc.timestampMs) / 1000L
-                        if (durationSec >= 30L && stopPointCount > 0) {
-                            rawStops.add(
-                                StationaryStop(
-                                    x = sumX / stopPointCount,
-                                    y = sumY / stopPointCount,
-                                    durationSec = durationSec,
-                                    startTimestampMs = stopStartBc.timestampMs,
-                                    endTimestampMs = stopLastBc.timestampMs
-                                )
-                            )
-                        }
-                    }
-                    stopStartBc = null
-                    stopLastBc = null
-                }
-            }
-
-            if (stopStartBc != null && stopLastBc != null) {
-                val durationSec = (stopLastBc.timestampMs - stopStartBc.timestampMs) / 1000L
-                if (durationSec >= 30L && stopPointCount > 0) {
-                    rawStops.add(
-                        StationaryStop(
-                            x = sumX / stopPointCount,
-                            y = sumY / stopPointCount,
-                            durationSec = durationSec,
-                            startTimestampMs = stopStartBc.timestampMs,
-                            endTimestampMs = stopLastBc.timestampMs
-                        )
-                    )
-                }
-            }
-
-            val merged = mutableListOf<StationaryStop>()
-            for (stop in rawStops) {
-                if (merged.isEmpty()) {
-                    merged.add(stop)
-                } else {
-                    val prev = merged.last()
-                    val gapMs = stop.startTimestampMs - prev.endTimestampMs
-                    if (gapMs in 0..60000L) {
-                        val totalSec = prev.durationSec + stop.durationSec
-                        val w1 = prev.durationSec.toDouble() / totalSec
-                        val w2 = stop.durationSec.toDouble() / totalSec
-                        val combinedX = prev.x * w1 + stop.x * w2
-                        val combinedY = prev.y * w1 + stop.y * w2
-
-                        merged[merged.lastIndex] = StationaryStop(
-                            x = combinedX,
-                            y = combinedY,
-                            durationSec = totalSec,
-                            startTimestampMs = prev.startTimestampMs,
-                            endTimestampMs = stop.endTimestampMs
-                        )
-                    } else {
-                        merged.add(stop)
-                    }
-                }
-            }
-            merged
-        }
+        MapLayerDrawers.computeStationaryStops(validBreadcrumbs, breadcrumbConfig.showStationaryStops)
     }
 
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -470,210 +366,38 @@ fun MapScreen(
                 )
             }
 
-            // 4. Draw Waypoint Markers & Labels
-            if (mapConfig.showWaypoints) {
-                route?.waypoints?.forEach { wp ->
-                    val center = camera.toScreenOffset(wp.x, wp.y)
-                    if (!camera.isScreenVisible(center, 40f)) return@forEach
-
-                    val isTarget = (wp == currentTargetWaypoint)
-                    val wpColor = if (isTarget) Color(0xFFFF3333) else Color(0xFF38BDF8)
-                    val radiusPx = if (isTarget) 10f else 6f
-
-                    drawCircle(
-                        color = wpColor,
-                        radius = radiusPx * zoomScale.coerceIn(0.5f, 2.5f),
-                        center = center
-                    )
-
-                    val cachedData = wpLayoutCache[wp]
-                    if (cachedData != null) {
-                        val normalX = cachedData.first.first
-                        val normalY = cachedData.first.second
-                        val textResult = cachedData.second
-
-                        val radiusScaled = radiusPx * zoomScale.coerceIn(0.5f, 2.5f)
-                        val clearance = radiusScaled + 8f
-
-                        val labelX: Float
-                        val labelY: Float
-
-                        if (abs(normalX) >= abs(normalY)) {
-                            if (normalX < 0f) {
-                                labelX = center.x - clearance - textResult.size.width
-                                labelY = center.y - (textResult.size.height / 2f)
-                            } else {
-                                labelX = center.x + clearance
-                                labelY = center.y - (textResult.size.height / 2f)
-                            }
-                        } else {
-                            if (normalY < 0f) {
-                                labelY = center.y - clearance - textResult.size.height
-                                labelX = center.x - (textResult.size.width / 2f)
-                            } else {
-                                labelY = center.y + clearance
-                                labelX = center.x - (textResult.size.width / 2f)
-                            }
-                        }
-
-                        val bgPadding = 3f
-                        drawRect(
-                            color = Color.Black.copy(alpha = 0.20f),
-                            topLeft = Offset(labelX - bgPadding, labelY - bgPadding),
-                            size = Size(
-                                textResult.size.width + bgPadding * 2f,
-                                textResult.size.height + bgPadding * 2f
-                            )
-                        )
-
-                        drawText(
-                            textLayoutResult = textResult,
-                            topLeft = Offset(labelX, labelY)
-                        )
-                    }
-                }
+// 4. Draw Waypoint Markers & Labels
+            if (mapConfig.showWaypoints && route != null) {
+                drawWaypointsLayer(
+                    camera = camera,
+                    waypoints = route.waypoints,
+                    mapConfig = mapConfig,
+                    textMeasurer = textMeasurer,
+                    currentTargetWaypoint = currentTargetWaypoint,
+                    waypointArrivalTimes = waypointArrivalTimes
+                )
             }
 
             // 5. Draw Breadcrumbs Trail
-            val renderBreadcrumbs = mutableListOf<Breadcrumb>()
-            val offsetsList = mutableListOf<Offset>()
-            var lastPx = -9999f
-            var lastPy = -9999f
-
-            for (bc in validBreadcrumbs) {
-                val offset = camera.toScreenOffset(bc.location.x, bc.location.y)
-                if (!camera.isScreenVisible(offset)) continue
-
-                val dx = offset.x - lastPx
-                val dy = offset.y - lastPy
-                if (dx * dx + dy * dy >= 4.0f) {
-                    renderBreadcrumbs.add(bc)
-                    offsetsList.add(offset)
-                    lastPx = offset.x
-                    lastPy = offset.y
-                }
-            }
-
-            if (breadcrumbConfig.showBreadcrumbs && renderBreadcrumbs.isNotEmpty()) {
-                val totalCount = renderBreadcrumbs.size.toFloat()
-                val speedRange = (maxSpeed - minSpeed).toFloat().coerceAtLeast(0.001f)
-                val strideRange = (maxStride - minStride).toFloat().coerceAtLeast(0.001f)
-                val speedColor1 = Color(breadcrumbConfig.speedStartColor)
-                val speedColor2 = Color(breadcrumbConfig.speedEndColor)
-                val strideColor1 = Color(breadcrumbConfig.strideStartColor)
-                val strideColor2 = Color(breadcrumbConfig.strideEndColor)
-
-                val lineStroke = 1.0f * zoomScale.coerceIn(0.5f, 2f)
-                val baseDotRadius = breadcrumbConfig.dotDiameterPx * zoomScale.coerceIn(0.5f, 2.0f)
-                val minAlpha = breadcrumbConfig.oldestBreadcrumbAlpha.coerceIn(0.05f, 0.9f)
-
-                for (i in 1 until renderBreadcrumbs.size) {
-                    val p1 = offsetsList[i - 1]
-                    val p2 = offsetsList[i]
-                    val bc = renderBreadcrumbs[i]
-
-                    val color = when (breadcrumbConfig.colorMode) {
-                        BreadcrumbColorMode.GPS_PDR -> if (bc.isGpsFix) Color(0xFFFF3333) else Color(0xFF2196F3)
-                        BreadcrumbColorMode.SPEED -> {
-                            val spd = (bc.ekfState?.speedMps?.value ?: 0.0).coerceIn(0.0, 4.2)
-                            val t = ((spd - minSpeed) / speedRange).toFloat().coerceIn(0.0f, 1.0f)
-                            lerp(speedColor1, speedColor2, t)
-                        }
-                        BreadcrumbColorMode.STRIDE -> {
-                            val stride = bc.ekfState?.strideLengthMeters?.value ?: 0.75
-                            val t = ((stride - minStride) / strideRange).toFloat().coerceIn(0.0f, 1.0f)
-                            lerp(strideColor1, strideColor2, t)
-                        }
-                    }
-
-                    val alpha = if (breadcrumbConfig.fadeWithAge) {
-                        (minAlpha + (1.0f - minAlpha) * (i / totalCount)).coerceIn(0f, 1f)
-                    } else 1.0f
-
-                    drawLine(
-                        color = color.copy(alpha = color.alpha * alpha),
-                        start = p1,
-                        end = p2,
-                        strokeWidth = lineStroke
-                    )
-                }
-
-                renderBreadcrumbs.forEachIndexed { i, bc ->
-                    val center = offsetsList[i]
-                    val color = when (breadcrumbConfig.colorMode) {
-                        BreadcrumbColorMode.GPS_PDR -> if (bc.isGpsFix) Color(0xFFFF3333) else Color(0xFF2196F3)
-                        BreadcrumbColorMode.SPEED -> {
-                            val spd = (bc.ekfState?.speedMps?.value ?: 0.0).coerceIn(0.0, 4.2)
-                            val t = ((spd - minSpeed) / speedRange).toFloat().coerceIn(0.0f, 1.0f)
-                            lerp(speedColor1, speedColor2, t)
-                        }
-                        BreadcrumbColorMode.STRIDE -> {
-                            val stride = bc.ekfState?.strideLengthMeters?.value ?: 0.75
-                            val t = ((stride - minStride) / strideRange).toFloat().coerceIn(0.0f, 1.0f)
-                            lerp(strideColor1, strideColor2, t)
-                        }
-                    }
-                    val alphaMultiplier = if (breadcrumbConfig.fadeWithAge) {
-                        (minAlpha + (1.0f - minAlpha) * (i / totalCount)).coerceIn(0f, 1f)
-                    } else 1.0f
-                    val finalColor = color.copy(alpha = color.alpha * alphaMultiplier)
-
-                    if (breadcrumbConfig.showAccuracyCircles && bc.ekfState != null) {
-                        val accRadiusPx = (sqrt(bc.ekfState.position.variance) * camera.currentScale).toFloat().coerceIn(4f, 80f)
-                        drawCircle(
-                            color = finalColor.copy(alpha = 0.35f * alphaMultiplier),
-                            radius = accRadiusPx,
-                            center = center,
-                            style = Stroke(width = 1.0f)
-                        )
-                    }
-
-                    drawCircle(
-                        color = finalColor,
-                        radius = baseDotRadius,
-                        center = center
-                    )
-                }
+            if (breadcrumbConfig.showBreadcrumbs && validBreadcrumbs.isNotEmpty()) {
+                drawBreadcrumbsLayer(
+                    camera = camera,
+                    breadcrumbs = validBreadcrumbs,
+                    breadcrumbConfig = breadcrumbConfig,
+                    minSpeed = minSpeed,
+                    maxSpeed = maxSpeed,
+                    minStride = minStride,
+                    maxStride = maxStride
+                )
             }
 
             // 6. Draw Stationary Rest Stops
             if (breadcrumbConfig.showStationaryStops && mergedStationaryStops.isNotEmpty()) {
-                for (stop in mergedStationaryStops) {
-                    val stopCenter = camera.toScreenOffset(stop.x, stop.y)
-                    if (!camera.isScreenVisible(stopCenter)) continue
-
-                    val durationMin = stop.durationSec / 60
-                    val durationSecRem = stop.durationSec % 60
-                    val stopRadiusPx = (16f + (stop.durationSec / 60f).coerceAtMost(20f) * 1.0f) * zoomScale.coerceIn(0.8f, 2.5f)
-
-                    drawCircle(
-                        color = Color(0xFFFFB300).copy(alpha = 0.22f),
-                        radius = stopRadiusPx,
-                        center = stopCenter
-                    )
-                    drawCircle(
-                        color = Color(0xFFFFB300),
-                        radius = stopRadiusPx,
-                        center = stopCenter,
-                        style = Stroke(width = 2.0f * zoomScale.coerceIn(0.8f, 2.0f))
-                    )
-
-                    val timeText = if (durationMin > 0) "${durationMin}m ${durationSecRem}s" else "${durationSecRem}s"
-                    val textResult = textMeasurer.measure(
-                        text = timeText,
-                        style = TextStyle(color = Color(0xFFFFD700), fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    )
-
-                    val labelX = stopCenter.x - textResult.size.width / 2f
-                    val labelY = stopCenter.y + stopRadiusPx + 4f
-
-                    drawRect(
-                        color = Color.Black.copy(alpha = 0.65f),
-                        topLeft = Offset(labelX - 4f, labelY - 2f),
-                        size = Size(textResult.size.width + 8f, textResult.size.height + 4f)
-                    )
-                    drawText(textResult, topLeft = Offset(labelX, labelY))
-                }
+                drawStationaryStopsLayer(
+                    camera = camera,
+                    stops = mergedStationaryStops,
+                    textMeasurer = textMeasurer
+                )
             }
 
             // 7. Draw Hiker Position, Uncertainty Halo & Heading Wedge
@@ -943,6 +667,7 @@ fun MapScreen(
         }
 
         // --- LOWER RIGHT CORNER: Red Tracking Button & Rectangle Fit View ---
+// --- LOWER RIGHT CORNER: Mode-Aware Action Button & Fit View ---
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -953,17 +678,31 @@ fun MapScreen(
             Surface(
                 onClick = onToggleTracking,
                 shape = CircleShape,
-                color = if (isTracking) Color(0xFFDC2626) else Color(0xFFEF4444),
-                border = BorderStroke(2.dp, if (isTracking) Color.White else Color(0xFF991B1B)),
+                color = when {
+                    isTracking -> Color(0xFFDC2626) // Red square for Stop
+                    appState == com.example.irishhike.hike.AppState.ROUTE_SELECTED -> Color(0xFF059669) // Green for Start Hike
+                    else -> Color(0xFFEF4444) // Red dot for Record Free Track
+                },
+                border = BorderStroke(
+                    2.dp,
+                    if (isTracking) Color.White
+                    else if (appState == com.example.irishhike.hike.AppState.ROUTE_SELECTED) Color(0xFF34D399)
+                    else Color(0xFF991B1B)
+                ),
                 shadowElevation = 6.dp,
                 modifier = Modifier.size(52.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     if (isTracking) {
+                        // Stop recording square
                         Canvas(modifier = Modifier.size(17.dp)) {
                             drawRect(color = Color.White)
                         }
+                    } else if (appState == com.example.irishhike.hike.AppState.ROUTE_SELECTED) {
+                        // Play / Start Hike triangle
+                        Text("▶", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     } else {
+                        // Record dot
                         Canvas(modifier = Modifier.size(19.dp)) {
                             drawCircle(color = Color.White)
                         }

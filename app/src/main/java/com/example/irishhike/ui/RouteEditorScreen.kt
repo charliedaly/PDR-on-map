@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -72,7 +73,6 @@ import com.example.irishhike.ui.map.MapLayerDrawers.drawGridlinesLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
 import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
-import com.example.irishhike.util.OsmTileManager
 import com.example.irishhike.util.RouteReportExporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -104,6 +104,10 @@ fun toIrishGridRef(x: Double, y: Double, withSpaces: Boolean = false): String {
     val northingStr = localN.toString().padStart(5, '0')
 
     return if (withSpaces) "$letter $eastingStr $northingStr" else "$letter$eastingStr$northingStr"
+}
+
+private fun csvQuote(text: String): String {
+    return "\"${text.replace("\"", "\"\"")}\""
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -178,7 +182,7 @@ fun RouteEditorScreen(
 
         val header = "name,grid_ref,altitude,description"
         val rows = waypoints.map { wp ->
-            "${wp.name},${toIrishGridRef(wp.x, wp.y)},${wp.altitude.toInt()},\"${wp.description}\""
+            "${csvQuote(wp.name)},${toIrishGridRef(wp.x, wp.y)},${wp.altitude.toInt()},${csvQuote(wp.description)}"
         }
         val csv = (listOf(header) + rows).joinToString("\n")
 
@@ -241,7 +245,6 @@ fun RouteEditorScreen(
                     }
                 },
                 actions = {
-                    // Export Menu (Only Image export is here; PDF export is in WaypointViewScreen)
                     Box {
                         IconButton(onClick = { showExportMenu = true }) {
                             Text("🖼️", fontSize = 16.sp)
@@ -401,6 +404,9 @@ fun RouteEditorScreen(
                         },
                         onSelectWaypoint = { index ->
                             selectedWaypointIndex = if (index >= 0) index else null
+                        },
+                        onEditWaypoint = { idx, wp ->
+                            waypointToEditInDialog = idx to wp
                         }
                     )
                 }
@@ -428,12 +434,11 @@ fun RouteEditorScreen(
             }
         }
 
-        // Edit Dialog includes Description field
         waypointToEditInDialog?.let { (idx, wp) ->
-            var editName by remember { mutableStateOf(wp.name) }
-            var editDesc by remember { mutableStateOf(wp.description) }
-            var editGridRef by remember { mutableStateOf(toIrishGridRef(wp.x, wp.y, withSpaces = false)) }
-            var editAlt by remember { mutableStateOf(wp.altitude.toInt().toString()) }
+            var editName by remember(wp) { mutableStateOf(wp.name) }
+            var editDesc by remember(wp) { mutableStateOf(wp.description) }
+            var editGridRef by remember(wp) { mutableStateOf(toIrishGridRef(wp.x, wp.y, withSpaces = false)) }
+            var editAlt by remember(wp) { mutableStateOf(wp.altitude.toInt().toString()) }
 
             AlertDialog(
                 onDismissRequest = { waypointToEditInDialog = null },
@@ -457,7 +462,7 @@ fun RouteEditorScreen(
                         OutlinedTextField(
                             value = editGridRef,
                             onValueChange = { editGridRef = it },
-                            label = { Text("Irish Grid Ref (e.g. W7817473999)") },
+                            label = { Text("Irish Grid Ref") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -509,22 +514,6 @@ fun RouteEditorScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun RouteEditorScreen(
-    route: Route,
-    onSaveRoute: (Route) -> Unit,
-    onNavigateBack: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    RouteEditorScreen(
-        initialRoute = route,
-        onSaveRoute = { _, r -> onSaveRoute(r) },
-        onBack = onNavigateBack,
-        modifier = modifier
-    )
-}
-
 @Composable
 fun MapRouteEditor(
     waypoints: List<Waypoint>,
@@ -539,6 +528,7 @@ fun MapRouteEditor(
     onAppendWaypoint: (Double, Double, Double) -> Unit,
     onDeleteWaypoint: (Int) -> Unit,
     onSelectWaypoint: (Int) -> Unit,
+    onEditWaypoint: (Int, Waypoint) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -584,23 +574,36 @@ fun MapRouteEditor(
     var frozenBounds by remember { mutableStateOf<MetricBounds?>(null) }
 
     if (draggingIndex == null) {
-        var minX = Double.MAX_VALUE
-        var maxX = -Double.MAX_VALUE
-        var minY = Double.MAX_VALUE
-        var maxY = -Double.MAX_VALUE
-        waypoints.forEach { wp ->
-            if (wp.x < minX) minX = wp.x
-            if (wp.x > maxX) maxX = wp.x
-            if (wp.y < minY) minY = wp.y
-            if (wp.y > maxY) maxY = wp.y
+        if (waypoints.isEmpty()) {
+            frozenBounds = MetricBounds(20000.0, 360000.0, 20000.0, 450000.0)
+        } else if (waypoints.size == 1) {
+            val wp = waypoints[0]
+            val regionalSpan = 25000.0
+            frozenBounds = MetricBounds(
+                minX = (wp.x - regionalSpan).coerceAtLeast(0.0),
+                maxX = (wp.x + regionalSpan).coerceAtMost(400000.0),
+                minY = (wp.y - regionalSpan).coerceAtLeast(0.0),
+                maxY = (wp.y + regionalSpan).coerceAtMost(500000.0)
+            )
+        } else {
+            var minX = Double.MAX_VALUE
+            var maxX = -Double.MAX_VALUE
+            var minY = Double.MAX_VALUE
+            var maxY = -Double.MAX_VALUE
+            waypoints.forEach { wp ->
+                if (wp.x < minX) minX = wp.x
+                if (wp.x > maxX) maxX = wp.x
+                if (wp.y < minY) minY = wp.y
+                if (wp.y > maxY) maxY = wp.y
+            }
+            val padding = maxOf(800.0, maxOf(maxX - minX, maxY - minY) * 0.20)
+            frozenBounds = MetricBounds(
+                minX = minX - padding,
+                maxX = maxX + padding,
+                minY = minY - padding,
+                maxY = maxY + padding
+            )
         }
-        val padding = maxOf(400.0, maxOf(maxX - minX, maxY - minY) * 0.20)
-        frozenBounds = MetricBounds(
-            minX = minX - padding,
-            maxX = maxX + padding,
-            minY = minY - padding,
-            maxY = maxY + padding
-        )
     }
 
     val bounds = frozenBounds ?: MetricBounds(0.0, 1000.0, 0.0, 1000.0)
@@ -780,7 +783,7 @@ fun MapRouteEditor(
 
                                 if (prevDist > 10f) {
                                     val zoomRatio = currDist / prevDist
-                                    val newZoom = (currentZoomScale * zoomRatio).coerceIn(0.4f, 8.0f)
+                                    val newZoom = (currentZoomScale * zoomRatio).coerceIn(0.01f, 100.0f)
                                     val effectiveZoom = newZoom / currentZoomScale
 
                                     val screenCenter = Offset(size.width / 2f, size.height / 2f)
@@ -808,7 +811,6 @@ fun MapRouteEditor(
                 baseBounds = bounds
             )
 
-            // Respects mapConfig for tiles and gridlines in the editor
             if (mapConfig.showOsmBackground) {
                 drawOsmTilesLayer(
                     camera = camera,
@@ -816,7 +818,8 @@ fun MapRouteEditor(
                     sharedTilePaint = sharedTilePaint,
                     sharedPolyMatrix = sharedPolyMatrix,
                     sharedSrcPoly = sharedSrcPoly,
-                    sharedDstPoly = sharedDstPoly
+                    sharedDstPoly = sharedDstPoly,
+                    hideTileSeams = mapConfig.hideOsmTileSeams
                 )
             }
 
@@ -940,7 +943,7 @@ fun MapRouteEditor(
                 modifier = Modifier.size(46.dp)
             ) {
                 IconButton(onClick = {
-                    val newZoom = (zoomScale * 1.35f).coerceAtMost(8.0f)
+                    val newZoom = (zoomScale * 1.4f).coerceAtMost(100.0f)
                     onZoomPanChange(newZoom, panOffset)
                 }) {
                     Text("+", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
@@ -954,7 +957,7 @@ fun MapRouteEditor(
                 modifier = Modifier.size(46.dp)
             ) {
                 IconButton(onClick = {
-                    val newZoom = (zoomScale / 1.35f).coerceAtLeast(0.4f)
+                    val newZoom = (zoomScale / 1.4f).coerceAtLeast(0.01f)
                     onZoomPanChange(newZoom, panOffset)
                 }) {
                     Text("-", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
@@ -977,7 +980,7 @@ fun MapRouteEditor(
             }
         }
 
-        // Selected Waypoint Info / Delete Card
+        // Selected Waypoint Info / Edit & Delete Card (Map View)
         if (selectedWaypointIndex != null && selectedWaypointIndex in waypoints.indices) {
             val wp = waypoints[selectedWaypointIndex]
             Surface(
@@ -991,13 +994,20 @@ fun MapRouteEditor(
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = "${selectedWaypointIndex + 1}. ${wp.name}",
                         color = Color(0xFF38BDF8),
                         fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "(%.0fm)".format(wp.altitude),
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.sp
                     )
                     Text(
                         text = toIrishGridRef(wp.x, wp.y, withSpaces = false),
@@ -1005,10 +1015,19 @@ fun MapRouteEditor(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp
                     )
+
+                    // Edit button directly on map view
+                    IconButton(
+                        onClick = { onEditWaypoint(selectedWaypointIndex, wp) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Text("✎", color = Color(0xFFFFB300), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+
                     if (waypoints.size > 1) {
                         IconButton(
                             onClick = { onDeleteWaypoint(selectedWaypointIndex) },
-                            modifier = Modifier.size(26.dp)
+                            modifier = Modifier.size(28.dp)
                         ) {
                             Text("🗑", color = Color(0xFFFF5252), fontSize = 12.sp)
                         }
@@ -1019,7 +1038,6 @@ fun MapRouteEditor(
     }
 }
 
-// Compact Read-Only Spreadsheet with Modal Edit and '+' Insert Below
 @Composable
 fun SpreadsheetRouteEditor(
     waypoints: List<Waypoint>,
@@ -1044,13 +1062,13 @@ fun SpreadsheetRouteEditor(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Name", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.weight(1.0f))
-                Text("Grid Ref", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(85.dp))
-                Text("Alt", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(42.dp))
-                Text("Actions", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(132.dp))
+                Text("Grid Ref", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(80.dp))
+                Text("Alt", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(38.dp))
+                Text("Actions", style = MaterialTheme.typography.labelSmall, color = Color(0xFF9FB3C8), modifier = Modifier.width(165.dp))
             }
         }
 
@@ -1072,10 +1090,9 @@ fun SpreadsheetRouteEditor(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 8.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // 1. Compact Name Display
                         Text(
                             text = "${index + 1}. ${wp.name}",
                             style = MaterialTheme.typography.bodySmall,
@@ -1086,44 +1103,46 @@ fun SpreadsheetRouteEditor(
                             modifier = Modifier.weight(1.0f)
                         )
 
-                        // 2. Compact Grid Ref Display
                         Text(
                             text = toIrishGridRef(wp.x, wp.y, withSpaces = false),
                             fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace,
                             color = Color(0xFF38BDF8),
                             maxLines = 1,
-                            modifier = Modifier.width(85.dp)
+                            modifier = Modifier.width(80.dp)
                         )
 
-                        // 3. Compact Altitude Display
                         Text(
                             text = "%.0fm".format(wp.altitude),
                             fontSize = 10.5.sp,
                             color = Color(0xFF94A3B8),
                             maxLines = 1,
-                            modifier = Modifier.width(42.dp)
+                            modifier = Modifier.width(38.dp)
                         )
 
-                        // 4. Action Buttons (Edit, Insert Below, Up, Down, Delete)
+                        // Action Buttons: widened & spaced with clear separation between Edit and Add
                         Row(
-                            modifier = Modifier.width(132.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.width(165.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             IconButton(
                                 onClick = { onEditWaypointInDialog(index, wp) },
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(28.dp)
                             ) {
-                                Text("✎", color = Color(0xFFFFB300), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("✎", color = Color(0xFFFFB300), fontSize = 13.sp, fontWeight = FontWeight.Bold)
                             }
+
+                            Spacer(modifier = Modifier.width(2.dp))
 
                             IconButton(
                                 onClick = { onInsertWaypointBelow(index) },
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(28.dp)
                             ) {
-                                Text("+", color = Color(0xFF10B981), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                Text("+", color = Color(0xFF10B981), fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             }
+
+                            Spacer(modifier = Modifier.width(2.dp))
 
                             IconButton(
                                 onClick = {
@@ -1135,9 +1154,9 @@ fun SpreadsheetRouteEditor(
                                     }
                                 },
                                 enabled = index > 0,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(26.dp)
                             ) {
-                                Text("↑", color = if (index > 0) Color.White else Color.Gray, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text("↑", color = if (index > 0) Color.White else Color.DarkGray, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
 
                             IconButton(
@@ -1150,9 +1169,9 @@ fun SpreadsheetRouteEditor(
                                     }
                                 },
                                 enabled = index < waypoints.size - 1,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(26.dp)
                             ) {
-                                Text("↓", color = if (index < waypoints.size - 1) Color.White else Color.Gray, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text("↓", color = if (index < waypoints.size - 1) Color.White else Color.DarkGray, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
 
                             IconButton(
@@ -1164,9 +1183,9 @@ fun SpreadsheetRouteEditor(
                                     }
                                 },
                                 enabled = waypoints.size > 1,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(26.dp)
                             ) {
-                                Text("🗑", color = if (waypoints.size > 1) Color(0xFFFF5252) else Color.Gray, fontSize = 11.sp)
+                                Text("🗑", color = if (waypoints.size > 1) Color(0xFFFF5252) else Color.DarkGray, fontSize = 12.sp)
                             }
                         }
                     }

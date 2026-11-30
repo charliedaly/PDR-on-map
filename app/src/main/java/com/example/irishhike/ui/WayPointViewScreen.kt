@@ -1,23 +1,20 @@
 package com.example.irishhike.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -37,9 +34,20 @@ import androidx.compose.ui.unit.sp
 import com.example.irishhike.config.HikeConfig
 import com.example.irishhike.model.Leg
 import com.example.irishhike.model.Route
+import com.example.irishhike.model.Waypoint
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+data class RouteCardStop(
+    val stopIndex: Int,
+    val waypoint: Waypoint,
+    val outgoingLeg: Leg?,
+    val legBearing: Double?,
+    val legDistanceMeters: Double?,
+    val legTimeMinutes: Double?,
+    val cumulativeMinutes: Double
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -55,10 +63,61 @@ fun WaypointViewScreen(
     modifier: Modifier = Modifier
 ) {
     val routeName = route?.name ?: "Route Waypoints"
-    val waypoints = route?.waypoints ?: emptyList()
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
-    var cumulativeMinutes = 0.0
+    // Build ordered journey stops from route.legs so repeating landmarks
+    // (return journeys, loops, figure-8s) get their own sequential rows.
+    val routeStops = remember(route, hikeConfig) {
+        val stops = mutableListOf<RouteCardStop>()
+        val legs = route?.legs ?: emptyList()
+        var cumulMinutes = 0.0
+
+        if (legs.isNotEmpty()) {
+            legs.forEachIndexed { i, leg ->
+                val distKm = leg.distanceMeters / 1000.0
+                val climbM = (leg.target.altitude - leg.start.altitude).coerceAtLeast(0.0)
+                val legTime = (distKm * hikeConfig.paceMinPerKm) + (climbM / 10.0 * hikeConfig.ascentMinPer10m)
+                cumulMinutes += legTime
+
+                stops.add(
+                    RouteCardStop(
+                        stopIndex = i + 1,
+                        waypoint = leg.start,
+                        outgoingLeg = leg,
+                        legBearing = leg.start.bearingTo(leg.target),
+                        legDistanceMeters = leg.distanceMeters,
+                        legTimeMinutes = legTime,
+                        cumulativeMinutes = cumulMinutes
+                    )
+                )
+            }
+            // Final destination stop (target of the final leg)
+            stops.add(
+                RouteCardStop(
+                    stopIndex = stops.size + 1,
+                    waypoint = legs.last().target,
+                    outgoingLeg = null,
+                    legBearing = null,
+                    legDistanceMeters = null,
+                    legTimeMinutes = null,
+                    cumulativeMinutes = cumulMinutes
+                )
+            )
+        } else if (route?.waypoints?.isNotEmpty() == true) {
+            stops.add(
+                RouteCardStop(
+                    stopIndex = 1,
+                    waypoint = route.waypoints.first(),
+                    outgoingLeg = null,
+                    legBearing = null,
+                    legDistanceMeters = null,
+                    legTimeMinutes = null,
+                    cumulativeMinutes = 0.0
+                )
+            )
+        }
+        stops
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -74,7 +133,7 @@ fun WaypointViewScreen(
                         )
                         val totalKm = (route?.totalLengthMeters ?: 0.0) / 1000.0
                         Text(
-                            text = "${waypoints.size} Waypoints • %.2f km".format(totalKm),
+                            text = "${routeStops.size} Stops • %.2f km".format(totalKm),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF9FB3C8)
                         )
@@ -100,7 +159,7 @@ fun WaypointViewScreen(
             )
         }
     ) { innerPadding ->
-        if (waypoints.isEmpty()) {
+        if (routeStops.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -119,33 +178,27 @@ fun WaypointViewScreen(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                itemsIndexed(waypoints) { index, wp ->
-                    val nextWp = waypoints.getOrNull(index + 1)
-                    val legBearing = nextWp?.let { wp.bearingTo(it) }
-                    val legDistM = nextWp?.let { wp.distanceTo(it) }
-
-                    val legTimeMin = if (nextWp != null && legDistM != null) {
-                        val distKm = legDistM / 1000.0
-                        val climbM = (nextWp.altitude - wp.altitude).coerceAtLeast(0.0)
-                        (distKm * hikeConfig.paceMinPerKm) + (climbM / 10.0 * hikeConfig.ascentMinPer10m)
-                    } else null
-
-                    if (legTimeMin != null) {
-                        cumulativeMinutes += legTimeMin
-                    }
+                itemsIndexed(routeStops) { index, stop ->
+                    val wp = stop.waypoint
+                    val leg = stop.outgoingLeg
 
                     val wpKey = "${wp.x.toInt()}_${wp.y.toInt()}"
-                    val arrivalTimeMs = waypointArrivalTimes[wpKey]
+                    val arrivalTimeMs = waypointArrivalTimes["${index}_$wpKey"] ?: waypointArrivalTimes[wpKey]
                     val arrivalStr = arrivalTimeMs?.let { timeFormatter.format(Date(it)) }
 
-                    val isCurrentTarget = (activeLeg?.target == wp)
+                    // Highlight the specific leg target currently being hiked towards
+                    val isCurrentTarget = (activeLeg != null && index == currentLegIndex + 1)
 
                     Card(
                         shape = RoundedCornerShape(8.dp),
                         colors = CardDefaults.cardColors(
                             containerColor = if (isCurrentTarget) Color(0xFF1E293B) else Color(0xFF0F172A)
                         ),
-                        border = if (isCurrentTarget) BorderStroke(1.5.dp, Color(0xFFFFD700)) else BorderStroke(1.dp, Color(0xFF1E293B)),
+                        border = if (isCurrentTarget) {
+                            BorderStroke(1.5.dp, Color(0xFFFFD700))
+                        } else {
+                            BorderStroke(1.dp, Color(0xFF1E293B))
+                        },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -165,7 +218,7 @@ fun WaypointViewScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = "${index + 1}.",
+                                        text = "${stop.stopIndex}.",
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 13.sp,
                                         color = if (isCurrentTarget) Color(0xFFFFD700) else Color(0xFF38BDF8)
@@ -212,10 +265,11 @@ fun WaypointViewScreen(
                                 color = Color(0xFF9FB3C8)
                             )
 
-                            // Line 3: Description if present
-                            if (wp.description.isNotBlank()) {
+                            // Line 3: Description / Travel advice for this specific leg
+                            val commentText = leg?.legDescription?.ifBlank { wp.description } ?: wp.description
+                            if (commentText.isNotBlank()) {
                                 Text(
-                                    text = wp.description,
+                                    text = commentText,
                                     fontSize = 11.sp,
                                     color = Color(0xFFCBD5E1),
                                     style = MaterialTheme.typography.bodySmall
@@ -223,10 +277,15 @@ fun WaypointViewScreen(
                             }
 
                             // Line 4: Leg Estimates to Next Waypoint
-                            if (nextWp != null && legBearing != null && legDistM != null && legTimeMin != null) {
-                                val distStr = if (legDistM >= 1000.0) "%.2fkm".format(legDistM / 1000.0) else "%.0fm".format(legDistM)
-                                val cumulH = (cumulativeMinutes / 60).toInt()
-                                val cumulM = (cumulativeMinutes % 60).toInt()
+                            if (leg != null && stop.legBearing != null && stop.legDistanceMeters != null && stop.legTimeMinutes != null) {
+                                val distStr = if (stop.legDistanceMeters >= 1000.0) {
+                                    "%.2fkm".format(stop.legDistanceMeters / 1000.0)
+                                } else {
+                                    "%.0fm".format(stop.legDistanceMeters)
+                                }
+
+                                val cumulH = (stop.cumulativeMinutes / 60).toInt()
+                                val cumulM = (stop.cumulativeMinutes % 60).toInt()
 
                                 Row(
                                     modifier = Modifier
@@ -236,7 +295,7 @@ fun WaypointViewScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "➔ %03.0f° • $distStr • +%.0f min".format(legBearing, legTimeMin),
+                                        text = "➔ %03.0f° • $distStr • +%.0f min".format(stop.legBearing, stop.legTimeMinutes),
                                         fontSize = 10.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = Color(0xFF38BDF8)
