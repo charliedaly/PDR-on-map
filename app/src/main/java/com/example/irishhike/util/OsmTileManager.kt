@@ -17,7 +17,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -59,7 +58,6 @@ object OsmTileManager {
         val tileFile = File(context.filesDir, "tiles_topo/$zoom/$tileX/$tileY.png")
         if (tileFile.exists() && tileFile.length() > 0L) return true
 
-        // Check bundled app assets
         return try {
             context.assets.open("tiles_topo/$zoom/$tileX/$tileY.png").use { true }
         } catch (_: Exception) {
@@ -68,7 +66,13 @@ object OsmTileManager {
     }
 
     @OptIn(DelicateCoroutinesApi::class)
-    fun getTileBitmapFromCacheOnly(context: Context, zoom: Int, tileX: Int, tileY: Int): ImageBitmap? {
+    fun getTileBitmapFromCacheOnly(
+        context: Context,
+        zoom: Int,
+        tileX: Int,
+        tileY: Int,
+        allowNetwork: Boolean = true // <-- Network gate
+    ): ImageBitmap? {
         val cacheKey = "$zoom/$tileX/$tileY"
         memoryCache.get(cacheKey)?.let { return it }
 
@@ -79,52 +83,88 @@ object OsmTileManager {
                 var pZoom = zoom
                 var pX = tileX
                 var pY = tileY
+                var foundBitmap: Bitmap? = null
 
+                // 1. Search current and parent zoom levels locally on disk / assets
                 while (pZoom >= 8) {
-                    var parentBitmap: Bitmap? = null
-
-                    // 1. Check local file storage
                     val pFile = File(context.filesDir, "tiles_topo/$pZoom/$pX/$pY.png")
-                    if (pFile.exists() && pFile.length() > 0) {
-                        parentBitmap = BitmapFactory.decodeFile(pFile.absolutePath)
+                    if (pFile.exists() && pFile.length() > 0L) {
+                        foundBitmap = BitmapFactory.decodeFile(pFile.absolutePath)
                     }
 
-                    // 2. Fallback to bundled assets
-                    if (parentBitmap == null) {
+                    if (foundBitmap == null) {
                         try {
-                            val assetBitmap = context.assets.open("tiles_topo/$pZoom/$pX/$pY.png").use { stream ->
-                                BitmapFactory.decodeStream(stream)
+                            context.assets.open("tiles_topo/$pZoom/$pX/$pY.png").use { stream ->
+                                foundBitmap = BitmapFactory.decodeStream(stream)
                             }
-                            if (assetBitmap != null) {
-                                parentBitmap = assetBitmap
-                            }
-                        } catch (_: Exception) {}
-                    }
-
-                    if (parentBitmap != null) {
-                        val deltaZ = zoom - pZoom
-                        if (deltaZ == 0) {
-                            memoryCache.put(cacheKey, parentBitmap.asImageBitmap())
-                        } else {
-                            val subGridSize = 1 shl deltaZ
-                            val subSize = (256 / subGridSize).coerceAtLeast(1)
-
-                            val subX = tileX % subGridSize
-                            val subY = tileY % subGridSize
-
-                            val cropX = (subX * subSize).coerceIn(0, 256 - subSize)
-                            val cropY = (subY * subSize).coerceIn(0, 256 - subSize)
-
-                            val croppedBitmap = Bitmap.createBitmap(parentBitmap, cropX, cropY, subSize, subSize)
-                            val scaledBitmap = Bitmap.createScaledBitmap(croppedBitmap, 256, 256, true)
-                            memoryCache.put(cacheKey, scaledBitmap.asImageBitmap())
+                        } catch (_: Exception) {
                         }
-                        notifyTileCacheUpdated()
-                        return@launch
                     }
+
+                    if (foundBitmap != null) {
+                        break
+                    }
+
                     pZoom--
                     pX /= 2
                     pY /= 2
+                }
+
+                // 2. Only fetch over HTTP if network is allowed (disabled during hike)
+                if (foundBitmap == null && allowNetwork) {
+                    try {
+                        val subdomains = arrayOf("a", "b", "c")
+                        val server = subdomains[(tileX + tileY) % 3]
+                        val tileDir = File(context.filesDir, "tiles_topo/$zoom/$tileX")
+                        if (!tileDir.exists()) tileDir.mkdirs()
+                        val tileFile = File(tileDir, "$tileY.png")
+
+                        val url =
+                            URL("https://$server.tile.opentopomap.org/$zoom/$tileX/$tileY.png")
+                        val conn = url.openConnection() as HttpURLConnection
+                        conn.setRequestProperty(
+                            "User-Agent",
+                            "IrishHike/2.0 (Android Hillwalking App; polite-fetch)"
+                        )
+                        conn.connectTimeout = 4000
+                        conn.readTimeout = 4000
+
+                        if (conn.responseCode == 200) {
+                            conn.inputStream.use { input ->
+                                FileOutputStream(tileFile).use { output ->
+                                    input.copyTo(output)
+                                }
+                            }
+                            if (tileFile.exists() && tileFile.length() > 0L) {
+                                foundBitmap = BitmapFactory.decodeFile(tileFile.absolutePath)
+                                pZoom = zoom
+                                pX = tileX
+                                pY = tileY
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val bmp = foundBitmap
+                if (bmp != null) {
+                    val deltaZ = zoom - pZoom
+                    if (deltaZ == 0) {
+                        memoryCache.put(cacheKey, bmp.asImageBitmap())
+                    } else {
+                        // Digital parent tile upscaling
+                        val subGridSize = 1 shl deltaZ
+                        val subSize = (256 / subGridSize).coerceAtLeast(1)
+                        val subX = tileX % subGridSize
+                        val subY = tileY % subGridSize
+                        val cropX = (subX * subSize).coerceIn(0, 256 - subSize)
+                        val cropY = (subY * subSize).coerceIn(0, 256 - subSize)
+
+                        val croppedBitmap = Bitmap.createBitmap(bmp, cropX, cropY, subSize, subSize)
+                        val scaledBitmap = Bitmap.createScaledBitmap(croppedBitmap, 256, 256, true)
+                        memoryCache.put(cacheKey, scaledBitmap.asImageBitmap())
+                    }
+                    notifyTileCacheUpdated()
                 }
             } catch (_: Exception) {
             } finally {
@@ -140,9 +180,9 @@ object OsmTileManager {
     @OptIn(DelicateCoroutinesApi::class)
     @Synchronized
     private fun notifyTileCacheUpdated() {
-        if (pendingNotifyJob?.isActive == true) return
+        pendingNotifyJob?.cancel()
         pendingNotifyJob = GlobalScope.launch(Dispatchers.Main) {
-            delay(100L)
+            delay(60L)
             tileCacheVersion.intValue++
         }
     }
@@ -158,125 +198,171 @@ object OsmTileManager {
     }
 
     @OptIn(DelicateCoroutinesApi::class)
-    fun getTileBitmap(context: Context, zoom: Int, tileX: Int, tileY: Int): ImageBitmap? {
+    fun getTileBitmap(
+        context: Context,
+        zoom: Int,
+        tileX: Int,
+        tileY: Int,
+        allowNetwork: Boolean = true
+    ): ImageBitmap? {
         val cacheKey = "$zoom/$tileX/$tileY"
         memoryCache.get(cacheKey)?.let { return it }
 
-        getTileBitmapFromCacheOnly(context, zoom, tileX, tileY)
+        getTileBitmapFromCacheOnly(context, zoom, tileX, tileY, allowNetwork)
         return null
     }
 
+    fun calculateRouteCorridorAreaSqKm(route: Route, bufferRadiusKm: Double = 0.6): Double {
+        val lengthKm = route.totalLengthMeters / 1000.0
+        val corridorWidthKm = bufferRadiusKm * 2.0
+        val stripArea = lengthKm * corridorWidthKm
+        val endCapsArea = Math.PI * bufferRadiusKm * bufferRadiusKm
+        return stripArea + endCapsArea
+    }
+
+    /**
+     * Downloads offline topo tiles along the route corridor.
+     * Enforces the 4x area-to-zoom step-down rule against user-configured maxAreaSqKm.
+     */
     suspend fun downloadRouteAreaTiles(
         context: Context,
         route: Route,
-        zoomLevels: List<Int> = listOf(10, 11, 12, 13, 14, 15, 16, 17),
+        maxAreaSqKm: Double = 50.0,
+        baseMaxZoom: Int = 14,
         onProgress: (Int, Int) -> Unit = { _, _ -> }
     ): Int = withContext(Dispatchers.IO) {
         if (route.waypoints.isEmpty()) return@withContext 0
 
-        var minX = Double.MAX_VALUE
-        var maxX = -Double.MAX_VALUE
-        var minY = Double.MAX_VALUE
-        var maxY = -Double.MAX_VALUE
+        val corridorArea = calculateRouteCorridorAreaSqKm(route, bufferRadiusKm = 0.6)
+        val excessRatio = corridorArea / maxAreaSqKm.coerceAtLeast(1.0)
 
-        route.waypoints.forEach { wp ->
-            if (wp.x < minX) minX = wp.x
-            if (wp.x > maxX) maxX = wp.x
-            if (wp.y < minY) minY = wp.y
-            if (wp.y > maxY) maxY = wp.y
+        // 4x Area Rule: Every 4x multiple of excess area reduces max pre-download zoom by 1
+        val zoomReduction = if (excessRatio > 1.0) {
+            (kotlin.math.ln(excessRatio) / kotlin.math.ln(4.0)).toInt()
+        } else {
+            0
+        }
+        val effectiveMaxZoom = (baseMaxZoom - zoomReduction).coerceIn(10, baseMaxZoom)
+
+        Log.i(
+            "OsmTileManager",
+            "Route corridor area: %.1f km² (Budget: %.0f km², Ratio: %.1fx) -> Target Max Zoom: %d".format(
+                corridorArea, maxAreaSqKm, excessRatio, effectiveMaxZoom
+            )
+        )
+
+        // 1. Sample points along all legs of the route every 400 meters
+        val sampledPoints = mutableListOf<Location>()
+        if (route.legs.isNotEmpty()) {
+            for (leg in route.legs) {
+                val start = leg.start
+                val target = leg.target
+                val dist = leg.distanceMeters
+                val steps = (dist / 400.0).toInt().coerceAtLeast(1)
+                for (s in 0..steps) {
+                    val t = s.toDouble() / steps
+                    val x = start.x + t * (target.x - start.x)
+                    val y = start.y + t * (target.y - start.y)
+                    sampledPoints.add(Location(x, y))
+                }
+            }
+        } else {
+            sampledPoints.addAll(route.waypoints)
         }
 
-        minX -= 1000.0
-        maxX += 1000.0
-        minY -= 1000.0
-        maxY += 1000.0
+        val latLonPoints = sampledPoints.map { CoordinateUtils.metricToLatLon(it) }
 
-        val swLatLon = CoordinateUtils.metricToLatLon(Location(minX, minY))
-        val neLatLon = CoordinateUtils.metricToLatLon(Location(maxX, maxY))
+        // 2. Build unique corridor tile set for zooms 10..effectiveMaxZoom
+        val targetZooms = (10..effectiveMaxZoom).toList()
+        val tilesToDownload = LinkedHashSet<Triple<Int, Int, Int>>()
 
-        val minLat = minOf(swLatLon.first, neLatLon.first)
-        val maxLat = maxOf(swLatLon.first, neLatLon.first)
-        val minLon = minOf(swLatLon.second, neLatLon.second)
-        val maxLon = maxOf(swLatLon.second, neLatLon.second)
+        for (z in targetZooms) {
+            for (pt in latLonPoints) {
+                val tx = lonToTileX(pt.second, z)
+                val ty = latToTileY(pt.first, z)
 
-        val totalTilesList = mutableListOf<Triple<Int, Int, Int>>()
-
-        for (z in zoomLevels) {
-            val minTileX = lonToTileX(minLon, z)
-            val maxTileX = lonToTileX(maxLon, z)
-            val minTileY = latToTileY(maxLat, z)
-            val maxTileY = latToTileY(minLat, z)
-
-            for (x in minTileX..maxTileX) {
-                for (y in minTileY..maxTileY) {
-                    totalTilesList.add(Triple(z, x, y))
+                // 1-tile buffer ring creates ~600m - 1km corridor
+                for (dx in -1..1) {
+                    for (dy in -1..1) {
+                        tilesToDownload.add(Triple(z, tx + dx, ty + dy))
+                    }
                 }
             }
         }
 
-        val total = totalTilesList.size
+        // 3. Skip tiles already downloaded and cached locally
+        val missingTiles = tilesToDownload.filter { (z, x, y) ->
+            val file = File(context.filesDir, "tiles_topo/$z/$x/$y.png")
+            !file.exists() || file.length() == 0L
+        }
+
+        val total = missingTiles.size
+        if (total == 0) {
+            TileDownloadManifest.markRouteDownloaded(context, route.name)
+            return@withContext 0
+        }
+
+        Log.i("OsmTileManager", "Downloading $total missing corridor tiles for '${route.name}'")
+
         var downloaded = 0
         var successCount = 0
         var consecutiveErrors = 0
 
-        Log.i("OsmTileManager", "Background downloading $total route tiles for '${route.name}'")
-
-        for (tile in totalTilesList) {
+        for (tile in missingTiles) {
             val (z, x, y) = tile
             val tileDir = File(context.filesDir, "tiles_topo/$z/$x")
             if (!tileDir.exists()) tileDir.mkdirs()
-
             val tileFile = File(tileDir, "$y.png")
-            if (!tileFile.exists() || tileFile.length() == 0L) {
-                try {
-                    val subdomains = arrayOf("a", "b", "c")
-                    val server = subdomains[(x + y) % 3]
-                    val tileUrl = "https://$server.tile.opentopomap.org/$z/$x/$y.png"
-                    val conn = URL(tileUrl).openConnection() as HttpURLConnection
-                    conn.setRequestProperty("User-Agent", "IrishHike/2.0 (Android Hillwalking App; polite-background-fetch)")
-                    conn.connectTimeout = 8000
-                    conn.readTimeout = 8000
 
-                    when (conn.responseCode) {
-                        200 -> {
-                            conn.inputStream.use { input ->
-                                FileOutputStream(tileFile).use { output ->
-                                    input.copyTo(output)
-                                }
-                            }
-                            if (tileFile.length() > 0) {
-                                successCount++
-                                consecutiveErrors = 0
-                            }
-                            delay(80L)
+            try {
+                val subdomains = arrayOf("a", "b", "c")
+                val server = subdomains[(x + y) % 3]
+                val tileUrl = "https://$server.tile.opentopomap.org/$z/$x/$y.png"
+                val conn = URL(tileUrl).openConnection() as HttpURLConnection
+                conn.setRequestProperty(
+                    "User-Agent",
+                    "IrishHike/2.0 (Android Hillwalking App; polite-fetch)"
+                )
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+
+                when (conn.responseCode) {
+                    200 -> {
+                        conn.inputStream.use { input ->
+                            FileOutputStream(tileFile).use { output -> input.copyTo(output) }
                         }
-                        429, 503 -> {
-                            consecutiveErrors++
-                            Log.w("OsmTileManager", "Server throttling HTTP ${conn.responseCode} on $z/$x/$y. Backing off 8s...")
-                            if (consecutiveErrors >= 3) {
-                                Log.e("OsmTileManager", "Throttled repeatedly. Halting download batch to respect server policy.")
-                                break
-                            }
-                            delay(8000L)
+                        if (tileFile.length() > 0) {
+                            successCount++
+                            consecutiveErrors = 0
                         }
-                        else -> {
-                            Log.w("OsmTileManager", "HTTP ${conn.responseCode} for tile $z/$x/$y")
-                            delay(100L)
-                        }
+                        delay(80L)
                     }
-                } catch (e: Exception) {
-                    Log.e("OsmTileManager", "Failed tile $z/$x/$y: ${e.message}")
+
+                    429, 503 -> {
+                        consecutiveErrors++
+                        Log.w(
+                            "OsmTileManager",
+                            "Throttled HTTP ${conn.responseCode}. Backing off 8s..."
+                        )
+                        if (consecutiveErrors >= 3) {
+                            Log.e("OsmTileManager", "Server rate limit hit. Halting batch.")
+                            break
+                        }
+                        delay(8000L)
+                    }
+
+                    else -> delay(100L)
                 }
-            } else {
-                successCount++
+            } catch (e: Exception) {
+                Log.e("OsmTileManager", "Failed tile $z/$x/$y: ${e.message}")
             }
+
             downloaded++
             onProgress(downloaded, total)
         }
 
         clearCache()
         TileDownloadManifest.markRouteDownloaded(context, route.name)
-        Log.i("OsmTileManager", "Completed route area tile downloads: $successCount / $total ready.")
         return@withContext successCount
     }
 }

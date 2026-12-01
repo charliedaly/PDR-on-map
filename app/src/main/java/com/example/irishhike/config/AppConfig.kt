@@ -91,13 +91,19 @@ data class MapConfig(
     val isLegView: Boolean = false,
     val show1kmGrid: Boolean = false,
     val show100mGrid: Boolean = false,
-    val showWaypoints: Boolean = true,     // Toggle displaying waypoints on map
+    val showWaypoints: Boolean = true,
     val showWaypointNames: Boolean = true,
     val showWaypointHeights: Boolean = true,
     val showWaypointTimes: Boolean = true,
-    val showSundial: Boolean = true,       // Toggle displaying sundial indicator
+    val showSundial: Boolean = true,
     val gpsPollingIntervalMs: Long = 1000L,
     val showTelemetryViewport: Boolean = true,
-    val showOsmBackground: Boolean = false,
-    val hideOsmTileSeams: Boolean = true // Toggle to eliminate tile joins
+    val showOsmBackground: Boolean = true,
+    val hideOsmTileSeams: Boolean = false,
+    val maxRouteDownloadAreaSqKm: Double = 50.0,
+    val maxDownloadZoom: Int = 14,
+    val offlineDuringHike: Boolean = true,
+    // Waypoint Leg Styling
+    val routeLegColor: Long = 0xFF38BDF8, // Default: Cyan/Sky Blue
+    val routeLegWidthDp: Float = 3.5f      // Default: 3.5 dp
 )

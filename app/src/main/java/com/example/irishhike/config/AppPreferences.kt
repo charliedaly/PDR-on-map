@@ -20,7 +20,12 @@ class AppPreferences(context: Context) {
             .putLong("gps_interval_ms", config.gpsPollingIntervalMs)
             .putBoolean("show_telemetry", config.showTelemetryViewport)
             .putBoolean("show_osm_bg", config.showOsmBackground)
-            .putBoolean("hide_osm_seams", config.hideOsmTileSeams) // <-- Persist
+            .putBoolean("hide_osm_seams", config.hideOsmTileSeams)
+            .putFloat("max_route_area_sq_km", config.maxRouteDownloadAreaSqKm.toFloat())
+            .putInt("max_download_zoom", config.maxDownloadZoom)
+            .putBoolean("offline_during_hike", config.offlineDuringHike)
+            .putLong("route_leg_color", config.routeLegColor)     // <-- Persist color
+            .putFloat("route_leg_width", config.routeLegWidthDp)   // <-- Persist width
             .apply()
     }
 
@@ -36,8 +41,13 @@ class AppPreferences(context: Context) {
             showSundial = prefs.getBoolean("show_sundial", true),
             gpsPollingIntervalMs = prefs.getLong("gps_interval_ms", 1000L),
             showTelemetryViewport = prefs.getBoolean("show_telemetry", true),
-            showOsmBackground = prefs.getBoolean("show_osm_bg", false),
-            hideOsmTileSeams = prefs.getBoolean("hide_osm_seams", true)
+            showOsmBackground = prefs.getBoolean("show_osm_bg", true),
+            hideOsmTileSeams = prefs.getBoolean("hide_osm_seams", false),
+            maxRouteDownloadAreaSqKm = prefs.getFloat("max_route_area_sq_km", 50.0f).toDouble(),
+            maxDownloadZoom = prefs.getInt("max_download_zoom", 14),
+            offlineDuringHike = prefs.getBoolean("offline_during_hike", true),
+            routeLegColor = prefs.getLong("route_leg_color", 0xFF38BDF8), // <-- Load color
+            routeLegWidthDp = prefs.getFloat("route_leg_width", 3.5f)      // <-- Load width
         )
     }
 
@@ -161,6 +171,14 @@ class AppPreferences(context: Context) {
         val uriStr = prefs.getString("last_route_uri", null)
         val uri = uriStr?.let { android.net.Uri.parse(it) }
         return Triple(name, csv, uri)
+    }
+
+    fun saveStartPointMethod(methodName: String) {
+        prefs.edit().putString("last_start_point_method", methodName).apply()
+    }
+
+    fun loadStartPointMethod(): String {
+        return prefs.getString("last_start_point_method", "MAP_PICKER") ?: "MAP_PICKER"
     }
 
     fun saveSettingsTab(index: Int) {

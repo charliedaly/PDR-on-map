@@ -18,10 +18,10 @@ data class SunPosition(
 object SunPositionUtils {
 
     /**
-     * Calculates the sun's azimuth (degrees clockwise from North) and
-     * elevation (degrees above the horizon) for a given location and timestamp,
-     * as well as sunrise time, sunset time, and remaining daylight.
-     * Uses standard NOAA solar positioning equations.
+     * Standard NOAA solar positioning equations.
+     * Returns:
+     * - azimuthDeg: 0° = North, 90° = East (Right), 180° = South (Bottom), 270° = West (Left).
+     *   Moves strictly CLOCKWISE from East (morning) -> South (midday) -> West (evening).
      */
     fun calculateSunPosition(lat: Double, lon: Double, timestampMs: Long): SunPosition {
         val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
@@ -37,45 +37,45 @@ object SunPositionUtils {
         // Fractional year in radians
         val gamma = 2.0 * PI / 365.0 * (dayOfYear - 1 + (timeUtcHours - 12.0) / 24.0)
 
-        // Equation of time (in minutes)
+        // Equation of time in minutes
         val eqTime = 229.18 * (0.000075 + 0.001868 * cos(gamma) - 0.032077 * sin(gamma) -
                 0.014615 * cos(2.0 * gamma) - 0.040849 * sin(2.0 * gamma))
 
-        // Solar declination angle (in radians)
+        // Solar declination in radians
         val decl = 0.006918 - 0.399912 * cos(gamma) + 0.070257 * sin(gamma) -
                 0.006758 * cos(2.0 * gamma) + 0.000907 * sin(2.0 * gamma) -
                 0.002697 * cos(3.0 * gamma) + 0.00148 * sin(3.0 * gamma)
 
         // True solar time in minutes
         val timeOffset = eqTime + 4.0 * lon
-        val trueSolarTimeMin = (timeUtcHours * 60.0 + timeOffset) % 1440.0
+        val trueSolarTimeMin = (timeUtcHours * 60.0 + timeOffset + 1440.0) % 1440.0
 
-        // Solar hour angle in degrees and radians
-        val hourAngleDeg = if (trueSolarTimeMin / 4.0 < 0) {
-            trueSolarTimeMin / 4.0 + 180.0
-        } else {
-            trueSolarTimeMin / 4.0 - 180.0
-        }
+        // Solar Hour Angle: negative in morning (East), 0 at solar noon, positive in afternoon (West)
+        val hourAngleDeg = (trueSolarTimeMin / 4.0) - 180.0
         val hourAngleRad = Math.toRadians(hourAngleDeg)
         val latRad = Math.toRadians(lat)
 
-        // Solar zenith angle
-        val cosZenith = sin(latRad) * sin(decl) + cos(latRad) * cos(decl) * cos(hourAngleRad)
-        val zenithRad = acos(cosZenith.coerceIn(-1.0, 1.0))
-        val elevationDeg = 90.0 - Math.toDegrees(zenithRad)
+        // Solar elevation
+        val sinElev = sin(latRad) * sin(decl) + cos(latRad) * cos(decl) * cos(hourAngleRad)
+        val elevRad = asin(sinElev.coerceIn(-1.0, 1.0))
+        val elevationDeg = Math.toDegrees(elevRad)
 
-        // Solar azimuth angle (degrees clockwise from North)
-        val cosAzimuth = (sin(decl) - cos(zenithRad) * sin(latRad)) / (sin(zenithRad) * cos(latRad))
-        var azimuthDeg = Math.toDegrees(acos(cosAzimuth.coerceIn(-1.0, 1.0)))
+        // Solar azimuth: clockwise from North (0° = N, 90° = E, 180° = S, 270° = W)
+        val cosZenith = sinElev
+        val sinZenith = cos(elevRad).coerceAtLeast(1e-6)
+        val cosAz = (sin(decl) - sin(latRad) * cosZenith) / (cos(latRad) * sinZenith)
+        val azBaseDeg = Math.toDegrees(acos(cosAz.coerceIn(-1.0, 1.0)))
 
-        if (hourAngleDeg > 0) {
-            azimuthDeg = (azimuthDeg + 180.0) % 360.0
+        // In standard NOAA solar geometry:
+        // Morning (hourAngle < 0): Sun is in East -> azimuth = azBaseDeg (0..180°)
+        // Afternoon (hourAngle > 0): Sun is in West -> azimuth = 360° - azBaseDeg (180..360°)
+        val azimuthDeg = if (hourAngleDeg > 0.0) {
+            (360.0 - azBaseDeg) % 360.0
         } else {
-            azimuthDeg = (540.0 - azimuthDeg) % 360.0
+            azBaseDeg % 360.0
         }
 
-        // --- Sunrise and Sunset Calculation ---
-        // Solar zenith angle for sunrise/sunset is 90.833° (accounting for atmospheric refraction)
+        // Sunrise and Sunset calculation (zenith = 90.833° for atmospheric refraction)
         val zenithSunriseRad = Math.toRadians(90.833)
         val cosHA = (cos(zenithSunriseRad) - sin(latRad) * sin(decl)) / (cos(latRad) * cos(decl))
 
@@ -94,10 +94,11 @@ object SunPositionUtils {
             sunriseFormatted = formatUtcMinutesToLocal(timestampMs, sunriseUtcMin)
             sunsetFormatted = formatUtcMinutesToLocal(timestampMs, sunsetUtcMin)
 
-            val cosAzimuthSR = (sin(decl) - cos(zenithSunriseRad) * sin(latRad)) / (sin(zenithSunriseRad) * cos(latRad))
-            val azBase = Math.toDegrees(acos(cosAzimuthSR.coerceIn(-1.0, 1.0)))
-            sunriseAzimuthDeg = azBase
-            sunsetAzimuthDeg = (360.0 - azBase) % 360.0
+            // Sunrise is in the East (0°..180°); Sunset is in the West (180°..360°)
+            val cosAzSR = (sin(decl) - cos(zenithSunriseRad) * sin(latRad)) / (sin(zenithSunriseRad) * cos(latRad))
+            val azBaseSR = Math.toDegrees(acos(cosAzSR.coerceIn(-1.0, 1.0)))
+            sunriseAzimuthDeg = azBaseSR
+            sunsetAzimuthDeg = (360.0 - azBaseSR) % 360.0
 
             val nowUtcMin = timeUtcHours * 60.0
             if (elevationDeg > 0.0 && nowUtcMin < sunsetUtcMin) {
@@ -115,8 +116,8 @@ object SunPositionUtils {
             sunriseFormatted = sunriseFormatted,
             sunsetFormatted = sunsetFormatted,
             remainingDaylightText = remainingDaylightText,
-            sunriseAzimuthDeg = (sunriseAzimuthDeg % 360.0 + 360.0) % 360.0,
-            sunsetAzimuthDeg = (sunsetAzimuthDeg % 360.0 + 360.0) % 360.0
+            sunriseAzimuthDeg = sunriseAzimuthDeg,
+            sunsetAzimuthDeg = sunsetAzimuthDeg
         )
     }
 

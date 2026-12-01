@@ -12,12 +12,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,7 +47,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -73,10 +73,7 @@ import com.example.irishhike.ui.map.MapLayerDrawers.drawGridlinesLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
 import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
-import com.example.irishhike.util.RouteReportExporter
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.example.irishhike.util.OsmTileManager
 import kotlin.math.hypot
 import kotlin.math.round
 
@@ -143,13 +140,12 @@ fun RouteEditorScreen(
     var viewMode by remember { mutableStateOf(RouteEditorViewMode.MAP) }
     var selectedWaypointIndex by remember { mutableStateOf<Int?>(null) }
     var waypointToEditInDialog by remember { mutableStateOf<Pair<Int, Waypoint>?>(null) }
-    var showExportMenu by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
     val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
     var pendingCsvToSave by remember { mutableStateOf<String?>(null) }
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
@@ -226,13 +222,14 @@ fun RouteEditorScreen(
                 title = {
                     Column {
                         Text(
-                            text = "Edit Route: $routeName",
+                            text = routeName,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${waypoints.size} waypoints • Mode: ${viewMode.name}",
+                            text = "${waypoints.size} waypoints • ${if (viewMode == RouteEditorViewMode.MAP) "Map View" else "Spreadsheet View"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF9FB3C8),
                             fontSize = 11.sp
@@ -245,78 +242,7 @@ fun RouteEditorScreen(
                     }
                 },
                 actions = {
-                    Box {
-                        IconButton(onClick = { showExportMenu = true }) {
-                            Text("🖼️", fontSize = 16.sp)
-                        }
-                        DropdownMenu(
-                            expanded = showExportMenu,
-                            onDismissRequest = { showExportMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Export Route Map (Image)") },
-                                onClick = {
-                                    showExportMenu = false
-                                    coroutineScope.launch(Dispatchers.IO) {
-                                        val route = Route.createFromWaypoints(routeName, waypoints)
-                                        val imgFile = RouteReportExporter.exportRouteMapImage(context, route, mapConfig)
-                                        withContext(Dispatchers.Main) {
-                                            if (imgFile != null) {
-                                                Toast.makeText(context, "Saved Map Image to:\n${imgFile.name}", Toast.LENGTH_LONG).show()
-                                            } else {
-                                                Toast.makeText(context, "Failed exporting image", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                    }
-
-                    IconButton(onClick = { handleSave(forceSaveAs = true) }) {
-                        Text("💾+", fontSize = 16.sp, color = Color.White)
-                    }
-
-                    IconButton(onClick = {
-                        viewMode = if (viewMode == RouteEditorViewMode.MAP) {
-                            RouteEditorViewMode.SPREADSHEET
-                        } else {
-                            RouteEditorViewMode.MAP
-                        }
-                    }) {
-                        Text(
-                            text = if (viewMode == RouteEditorViewMode.MAP) "📊" else "🗺️",
-                            fontSize = 18.sp
-                        )
-                    }
-
-                    IconButton(onClick = {
-                        waypoints = waypoints.reversed()
-                    }) {
-                        Text("↕", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color(0xFF0F172A),
-                    titleContentColor = Color.White
-                )
-            )
-        },
-        bottomBar = {
-            Surface(
-                color = Color(0xFF0F172A),
-                border = BorderStroke(1.dp, Color(0xFF1E293B)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                    // 1. View Mode Switcher
                     Button(
                         onClick = {
                             viewMode = if (viewMode == RouteEditorViewMode.MAP) {
@@ -325,24 +251,65 @@ fun RouteEditorScreen(
                                 RouteEditorViewMode.MAP
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 30.dp, minWidth = 1.dp)
+                            .padding(end = 6.dp)
                     ) {
                         Text(
-                            text = if (viewMode == RouteEditorViewMode.MAP) "📊 Spreadsheet" else "🗺️ Map Editor",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            text = if (viewMode == RouteEditorViewMode.MAP) "📊 Table" else "🗺️ Map",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
                         )
                     }
 
+                    // 2. Primary Save Button
                     Button(
                         onClick = { handleSave(forceSaveAs = false) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669))
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 30.dp, minWidth = 1.dp)
+                            .padding(end = 4.dp)
                     ) {
-                        Text("💾 Save Route", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Text("Save", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     }
-                }
-            }
+
+                    // 3. Overflow Menu (Save As, Reverse Route)
+                    Box {
+                        IconButton(onClick = { showMoreMenu = true }) {
+                            Text("⋮", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                        DropdownMenu(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { showMoreMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Save As...") },
+                                onClick = {
+                                    showMoreMenu = false
+                                    handleSave(forceSaveAs = true)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Reverse Route Direction") },
+                                onClick = {
+                                    showMoreMenu = false
+                                    waypoints = waypoints.reversed()
+                                }
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color(0xFF0F172A),
+                    titleContentColor = Color.White
+                )
+            )
         }
+        // BottomBar removed completely to maximize map & spreadsheet height
     ) { innerPadding ->
         Box(
             modifier = Modifier
@@ -434,6 +401,7 @@ fun RouteEditorScreen(
             }
         }
 
+        // Edit Dialog
         waypointToEditInDialog?.let { (idx, wp) ->
             var editName by remember(wp) { mutableStateOf(wp.name) }
             var editDesc by remember(wp) { mutableStateOf(wp.description) }
@@ -532,6 +500,7 @@ fun MapRouteEditor(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val tileCacheVersion by remember { OsmTileManager.tileCacheVersion }
     var draggingIndex by remember { mutableStateOf<Int?>(null) }
     val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
 
@@ -802,6 +771,8 @@ fun MapRouteEditor(
                     }
                 }
         ) {
+            val activeTileVersion = tileCacheVersion  // Forces redraw when background tiles arrive
+
             val camera = MapCamera(
                 widthPx = size.width,
                 heightPx = size.height,
@@ -1120,7 +1091,6 @@ fun SpreadsheetRouteEditor(
                             modifier = Modifier.width(38.dp)
                         )
 
-                        // Action Buttons: widened & spaced with clear separation between Edit and Add
                         Row(
                             modifier = Modifier.width(165.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),

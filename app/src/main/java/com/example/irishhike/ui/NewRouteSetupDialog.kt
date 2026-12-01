@@ -28,6 +28,10 @@ enum class StartPointMethod {
 @Composable
 fun NewRouteSetupDialog(
     ekfState: EkfState,
+    lastKnownGpsLocation: android.location.Location? = null,
+    currentMapCenter: Location? = null,
+    initialMethod: StartPointMethod = StartPointMethod.MAP_PICKER,
+    onMethodSelected: (StartPointMethod) -> Unit = {},
     onDismiss: () -> Unit,
     onConfirm: (name: String, startLocation: Location) -> Unit
 ) {
@@ -36,19 +40,34 @@ fun NewRouteSetupDialog(
         "Route ${sdf.format(Date())}"
     }
     var routeName by remember { mutableStateOf(defaultName) }
+
+    val hasGpsLock = ekfState.isInitializedWithGps || lastKnownGpsLocation != null
+
+    // Restore previous selection (fallback to MAP if GPS was saved but is currently unavailable)
     var selectedMethod by remember {
-        mutableStateOf(if (ekfState.isInitializedWithGps) StartPointMethod.GPS else StartPointMethod.GRID_REF)
+        mutableStateOf(
+            if (initialMethod == StartPointMethod.GPS && !hasGpsLock) StartPointMethod.MAP_PICKER
+            else initialMethod
+        )
     }
 
     var gridInput by remember { mutableStateOf("") }
     var altitudeInput by remember { mutableStateOf("100") }
 
-    // Validation for Irish Grid Ref (Letter A-Z except 'I', plus 6, 8, or 10 digits)
     val isGridValid = remember(gridInput) {
         val clean = gridInput.trim().uppercase().replace(Regex("\\s+"), "")
         clean.length in listOf(7, 9, 11) &&
                 clean[0] in 'A'..'Z' && clean[0] != 'I' &&
                 clean.substring(1).all { it.isDigit() }
+    }
+
+    val gpsMetricLoc: Location? = remember(ekfState, lastKnownGpsLocation) {
+        if (ekfState.isInitializedWithGps && ekfState.position.value.x > 0.0) {
+            Location(ekfState.position.value.x, ekfState.position.value.y, ekfState.altitudeMeters)
+        } else if (lastKnownGpsLocation != null) {
+            val metric = CoordinateUtils.latLonToMetric(lastKnownGpsLocation.latitude, lastKnownGpsLocation.longitude)
+            Location(metric.x, metric.y, lastKnownGpsLocation.altitude)
+        } else null
     }
 
     AlertDialog(
@@ -80,21 +99,30 @@ fun NewRouteSetupDialog(
                 ) {
                     FilterChip(
                         selected = selectedMethod == StartPointMethod.GPS,
-                        onClick = { selectedMethod = StartPointMethod.GPS },
+                        onClick = {
+                            selectedMethod = StartPointMethod.GPS
+                            onMethodSelected(StartPointMethod.GPS)
+                        },
                         label = { Text("Current GPS", fontSize = 11.sp) },
-                        enabled = ekfState.isInitializedWithGps,
+                        enabled = hasGpsLock,
                         modifier = Modifier.weight(1f)
                     )
                     FilterChip(
                         selected = selectedMethod == StartPointMethod.GRID_REF,
-                        onClick = { selectedMethod = StartPointMethod.GRID_REF },
+                        onClick = {
+                            selectedMethod = StartPointMethod.GRID_REF
+                            onMethodSelected(StartPointMethod.GRID_REF)
+                        },
                         label = { Text("Grid Ref", fontSize = 11.sp) },
                         modifier = Modifier.weight(1f)
                     )
                     FilterChip(
                         selected = selectedMethod == StartPointMethod.MAP_PICKER,
-                        onClick = { selectedMethod = StartPointMethod.MAP_PICKER },
-                        label = { Text("Centre Map", fontSize = 11.sp) },
+                        onClick = {
+                            selectedMethod = StartPointMethod.MAP_PICKER
+                            onMethodSelected(StartPointMethod.MAP_PICKER)
+                        },
+                        label = { Text("Map View", fontSize = 11.sp) },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -108,20 +136,23 @@ fun NewRouteSetupDialog(
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
                                 Text(
-                                    text = "Route will start at your current GPS lock:",
+                                    text = "Route will start at your current GPS location:",
                                     fontSize = 11.5.sp,
                                     color = Color.White
                                 )
-                                val hikerLoc = ekfState.position.value
-                                val easting6 = ((hikerLoc.x.toInt() % 100000) / 100).coerceIn(0, 999)
-                                val northing6 = ((hikerLoc.y.toInt() % 100000) / 100).coerceIn(0, 999)
-                                Text(
-                                    text = "Grid: %03d %03d • %.0fm alt".format(easting6, northing6, ekfState.altitudeMeters),
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = Color(0xFF38BDF8),
-                                    fontWeight = FontWeight.Bold
-                                )
+                                if (gpsMetricLoc != null) {
+                                    val easting6 = ((gpsMetricLoc.x.toInt() % 100000) / 100).coerceIn(0, 999)
+                                    val northing6 = ((gpsMetricLoc.y.toInt() % 100000) / 100).coerceIn(0, 999)
+                                    Text(
+                                        text = "Grid: %03d %03d • %.0fm alt".format(easting6, northing6, gpsMetricLoc.altitude),
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = Color(0xFF38BDF8),
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                } else {
+                                    Text("Waiting for GPS lock...", color = Color.Gray, fontSize = 11.sp)
+                                }
                             }
                         }
                     }
@@ -161,12 +192,27 @@ fun NewRouteSetupDialog(
                             color = Color(0xFF1E293B),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = "Opens editor at the geographic centre of Ireland (Athlone). You can zoom to your desired mountain and drag the pin to your trailhead.",
-                                fontSize = 11.5.sp,
-                                color = Color(0xFFCBD5E1),
-                                modifier = Modifier.padding(10.dp)
-                            )
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = "Route will start at the centre of your current map view:",
+                                    fontSize = 11.5.sp,
+                                    color = Color.White
+                                )
+                                val center = currentMapCenter ?: Location(200000.0, 250000.0, 100.0)
+                                val easting6 = ((center.x.toInt() % 100000) / 100).coerceIn(0, 999)
+                                val northing6 = ((center.y.toInt() % 100000) / 100).coerceIn(0, 999)
+                                Text(
+                                    text = "Grid: %03d %03d (%s)".format(
+                                        easting6,
+                                        northing6,
+                                        toIrishGridRef(center.x, center.y, false)
+                                    ),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFF38BDF8),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -180,26 +226,20 @@ fun NewRouteSetupDialog(
 
                     val startLoc: Location = when (selectedMethod) {
                         StartPointMethod.GPS -> {
-                            val pos = ekfState.position.value
-                            Location(pos.x, pos.y, ekfState.altitudeMeters)
+                            gpsMetricLoc ?: Location(200000.0, 250000.0, 100.0)
                         }
                         StartPointMethod.GRID_REF -> {
                             CoordinateUtils.parseGridRefToLocation(gridInput.trim(), finalAlt)
                         }
                         StartPointMethod.MAP_PICKER -> {
-                            // Default to current GPS if present, otherwise centre of Ireland
-                            if (ekfState.isInitializedWithGps) {
-                                Location(ekfState.position.value.x, ekfState.position.value.y, ekfState.altitudeMeters)
-                            } else {
-                                Location(200000.0, 250000.0, 100.0)
-                            }
+                            currentMapCenter ?: (gpsMetricLoc ?: Location(200000.0, 250000.0, 100.0))
                         }
                     }
 
                     onConfirm(finalName, startLoc)
                 },
                 enabled = when (selectedMethod) {
-                    StartPointMethod.GPS -> ekfState.isInitializedWithGps
+                    StartPointMethod.GPS -> hasGpsLock
                     StartPointMethod.GRID_REF -> isGridValid
                     StartPointMethod.MAP_PICKER -> true
                 }

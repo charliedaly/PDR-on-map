@@ -185,7 +185,8 @@ object MapLayerDrawers {
         sharedPolyMatrix: android.graphics.Matrix,
         sharedSrcPoly: FloatArray,
         sharedDstPoly: FloatArray,
-        hideTileSeams: Boolean = false
+        hideTileSeams: Boolean = false,
+        allowNetwork: Boolean = true // <-- Forwarded here
     ) {
         if (camera.currentScale <= 0.0) return
 
@@ -242,9 +243,9 @@ object MapLayerDrawers {
                     sharedPolyMatrix.reset()
                     if (sharedPolyMatrix.setPolyToPoly(sharedSrcPoly, 0, sharedDstPoly, 0, 4)) {
                         val tileImageBitmap = if (fromCacheOnly) {
-                            OsmTileManager.getTileBitmapFromCacheOnly(context, tile.zoom, tile.tileX, tile.tileY)
+                            OsmTileManager.getTileBitmapFromCacheOnly(context, tile.zoom, tile.tileX, tile.tileY, allowNetwork)
                         } else {
-                            OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY)
+                            OsmTileManager.getTileBitmap(context, tile.zoom, tile.tileX, tile.tileY, allowNetwork)
                         }
 
                         if (tileImageBitmap != null) {
@@ -799,8 +800,8 @@ object MapLayerDrawers {
                 drawRouteLegsLayer(
                     camera = camera,
                     legs = route.legs,
-                    defaultColor = if (isDarkBackground) Color(0xFF38BDF8) else Color(0xFF10B981),
-                    baseStrokeWidth = 4.5f
+                    defaultColor = Color(mapConfig.routeLegColor),
+                    baseStrokeWidth = mapConfig.routeLegWidthDp
                 )
             }
 

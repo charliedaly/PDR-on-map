@@ -44,27 +44,28 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
-import com.example.irishhike.repository.HikeRepository
-import com.example.irishhike.model.Location
 import com.example.irishhike.hike.AppState
+import com.example.irishhike.model.Location
+import com.example.irishhike.repository.HikeRepository
 import com.example.irishhike.ui.ControlPanel
+import com.example.irishhike.ui.FreeTrackInfoBar
 import com.example.irishhike.ui.HikeNavigationPanel
 import com.example.irishhike.ui.HikeViewModel
 import com.example.irishhike.ui.MapScreen
 import com.example.irishhike.ui.NavigationMessagePanel
+import com.example.irishhike.ui.NewRouteSetupDialog
 import com.example.irishhike.ui.RouteEditorScreen
 import com.example.irishhike.ui.TelemetryDashboard
 import com.example.irishhike.ui.WaypointViewScreen
-import com.example.irishhike.ui.FreeTrackInfoBar
-import com.example.irishhike.ui.NewRouteSetupDialog
 import com.example.irishhike.ui.theme.PDRWithEKFTestTheme
 import com.example.irishhike.util.RouteReportExporter
+import com.google.android.gms.location.LocationServices
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -220,6 +221,7 @@ fun MainDiagnosticScreen(
     val navigationMessages by viewModel.navigationMessages.collectAsState()
     val relativeBearingCorrection by viewModel.relativeBearingCorrection.collectAsState()
     val waypointArrivalTimes by viewModel.waypointArrivalTimes.collectAsState()
+    val currentMapCenter by viewModel.currentMapCenter.collectAsState()
 
     val isPlaybackPlaying by viewModel.isPlaybackPlaying.collectAsState()
     val isPlaybackPaused by viewModel.isPlaybackPaused.collectAsState()
@@ -233,6 +235,21 @@ fun MainDiagnosticScreen(
     var showSaveBreadcrumbsDialog by remember { mutableStateOf(false) }
     var showMainMenu by remember { mutableStateOf(false) }
     var showNewRouteDialog by remember { mutableStateOf(false) }
+
+    var lastKnownGpsLocation by remember { mutableStateOf<android.location.Location?>(null) }
+    val fusedLocationClient = remember { LocationServices.getFusedLocationProviderClient(context) }
+
+    LaunchedEffect(showNewRouteDialog) {
+        if (showNewRouteDialog) {
+            try {
+                fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                    if (loc != null) {
+                        lastKnownGpsLocation = loc
+                    }
+                }
+            } catch (_: SecurityException) {}
+        }
+    }
 
     LaunchedEffect(navigationMessages) {
         if (navigationMessages.any { it.text.contains("Hike completed", ignoreCase = true) }) {
@@ -313,16 +330,26 @@ fun MainDiagnosticScreen(
                                 }
                                 AppState.ROUTE_SELECTED -> {
                                     val route = activeRoute!!
+                                    val lengthKm = route.totalLengthMeters / 1000.0
+                                    val ascentM = route.totalAscentMeters
+                                    val estTime = route.formattedEstimatedTime(
+                                        paceMinPerKm = hikeConfig.paceMinPerKm,
+                                        ascentMinPer10m = hikeConfig.ascentMinPer10m
+                                    )
+
                                     Text(
                                         text = route.name,
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${route.numLegs} Legs • %.2f km • Tap ▶ to Start Hike".format(route.totalLengthMeters / 1000.0),
+                                        text = "%.1f km • ▲ %.0fm • ⏱ %s • Tap ▶ to Start".format(lengthKm, ascentM, estTime),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFF34D399)
+                                        color = Color(0xFF34D399),
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                                     )
                                 }
                                 AppState.ACTIVE_HIKE -> {
@@ -387,7 +414,7 @@ fun MainDiagnosticScreen(
                                     text = { Text("Create Route") },
                                     onClick = {
                                         showMainMenu = false
-                                        showNewRouteDialog = true // Opens dialog
+                                        showNewRouteDialog = true
                                     }
                                 )
                                 if (activeRoute != null) {
@@ -423,7 +450,7 @@ fun MainDiagnosticScreen(
                     .padding(horizontal = 6.dp, vertical = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // STATE-DRIVEN TOP VIEWPORT
+                // State-driven top navigation panel
                 when (appState) {
                     AppState.ROUTE_SELECTED, AppState.ACTIVE_HIKE -> {
                         HikeNavigationPanel(
@@ -443,7 +470,7 @@ fun MainDiagnosticScreen(
                         )
                     }
                     AppState.EXPLORING_MAP, AppState.PLAYING_BACK, AppState.EDITING_ROUTE -> {
-                        // Completely hidden: giving 100% of the screen height to the map
+                        // Hidden to maximize map visibility
                     }
                 }
 
@@ -489,6 +516,7 @@ fun MainDiagnosticScreen(
                     },
                     onIntervalSelected = { intervalMs -> viewModel.setGpsPollingInterval(context, intervalMs) },
                     onLoadTelemetryTrack = { trackPickerLauncher.launch("*/*") },
+                    onMapCenterChanged = { loc -> viewModel.setMapCenter(loc) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
@@ -507,7 +535,7 @@ fun MainDiagnosticScreen(
                         onStepBackPlayback = { viewModel.stepBackPlayback() },
                         onStepForwardPlayback = { viewModel.stepForwardPlayback() },
                         onSpeedSelected = { speed -> viewModel.setPlaybackSpeed(speed) },
-                        onClosePlayback = { viewModel.clearPlayback() }, // <-- Closes playback
+                        onClosePlayback = { viewModel.clearPlayback() },
                         onExportTrackImage = {
                             coroutineScope.launch(Dispatchers.IO) {
                                 val file = RouteReportExporter.exportTrackImage(
@@ -532,10 +560,14 @@ fun MainDiagnosticScreen(
             }
         }
 
-        // DIALOGS
+        // Dialogs
         if (showNewRouteDialog) {
             NewRouteSetupDialog(
                 ekfState = ekfState,
+                lastKnownGpsLocation = lastKnownGpsLocation,
+                currentMapCenter = currentMapCenter,
+                initialMethod = viewModel.getStartPointMethod(),
+                onMethodSelected = { method -> viewModel.saveStartPointMethod(method) },
                 onDismiss = { showNewRouteDialog = false },
                 onConfirm = { name, startLocation ->
                     showNewRouteDialog = false

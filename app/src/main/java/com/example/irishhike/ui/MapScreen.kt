@@ -43,7 +43,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,8 +55,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -73,6 +72,7 @@ import com.example.irishhike.config.MapConfig
 import com.example.irishhike.config.NavigationPreset
 import com.example.irishhike.config.PhoneMount
 import com.example.irishhike.data.EkfState
+import com.example.irishhike.hike.AppState
 import com.example.irishhike.model.Breadcrumb
 import com.example.irishhike.model.Leg
 import com.example.irishhike.model.Location
@@ -80,43 +80,30 @@ import com.example.irishhike.model.Route
 import com.example.irishhike.model.Waypoint
 import com.example.irishhike.ui.map.MapCamera
 import com.example.irishhike.ui.map.MapLayerDrawers
+import com.example.irishhike.ui.map.MapLayerDrawers.drawBreadcrumbsLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawGridlinesLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawOsmTilesLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawRouteLegsLayer
-import com.example.irishhike.ui.map.MapLayerDrawers.drawBreadcrumbsLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawStationaryStopsLayer
 import com.example.irishhike.ui.map.MapLayerDrawers.drawWaypointsLayer
-//import com.example.irishhike.ui.map.MapLayerDrawers.speedAndStrideStats
-//import com.example.irishhike.ui.map.MapLayerDrawers.computeSpeedAndStrideStats
 import com.example.irishhike.ui.map.MetricBounds
 import com.example.irishhike.util.CoordinateUtils
 import com.example.irishhike.util.OsmTileManager
 import com.example.irishhike.util.SunPositionUtils
 import kotlinx.coroutines.delay
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
-
-data class StationaryStop(
-    val x: Double,
-    val y: Double,
-    val durationSec: Long,
-    val startTimestampMs: Long,
-    val endTimestampMs: Long
-)
 
 @Composable
 fun MapScreen(
     route: Route?,
     breadcrumbs: List<Breadcrumb>,
     activeEkfState: EkfState,
-    appState: com.example.irishhike.hike.AppState = com.example.irishhike.hike.AppState.EXPLORING_MAP,
+    appState: AppState = AppState.EXPLORING_MAP,
     isTracking: Boolean = false,
     isPlaybackActive: Boolean = false,
     playbackTimestampMs: Long = 0L,
@@ -134,6 +121,7 @@ fun MapScreen(
     onResetDefaults: () -> Unit = {},
     onIntervalSelected: (Long) -> Unit = {},
     onLoadTelemetryTrack: (() -> Unit)? = null,
+    onMapCenterChanged: (Location) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -142,10 +130,14 @@ fun MapScreen(
     val show100mGrid = mapConfig.show100mGrid
 
     val viewportTracker = remember { ViewportTracker() }
+    var routeBoundsVersion by remember { mutableIntStateOf(0) }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+
+    var canvasWidthPx by remember { mutableFloatStateOf(0f) }
+    var canvasHeightPx by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(route?.name) {
         zoomScale = 1f
@@ -168,6 +160,7 @@ fun MapScreen(
     }
 
     val textMeasurer = rememberTextMeasurer()
+    val tileCacheVersion by remember { OsmTileManager.tileCacheVersion }
 
     val sharedTilePaint = remember {
         android.graphics.Paint().apply {
@@ -198,6 +191,28 @@ fun MapScreen(
         )
     }
 
+    // Report viewport center metric location when pan/zoom/size changes
+    LaunchedEffect(zoomScale, panOffset, canvasWidthPx, canvasHeightPx, viewportTracker.minX, viewportTracker.maxX) {
+        if (canvasWidthPx > 0f && canvasHeightPx > 0f) {
+            val camera = MapCamera(
+                widthPx = canvasWidthPx,
+                heightPx = canvasHeightPx,
+                zoomScale = zoomScale,
+                panOffset = panOffset,
+                isLegView = isLegView,
+                baseBounds = MetricBounds(
+                    minX = viewportTracker.minX,
+                    maxX = viewportTracker.maxX,
+                    minY = viewportTracker.minY,
+                    maxY = viewportTracker.maxY
+                )
+            )
+            val center = camera.toMetricLocation(Offset(canvasWidthPx / 2f, canvasHeightPx / 2f))
+            onMapCenterChanged(center)
+        }
+    }
+
+    // Unified stats calculation via MapLayerDrawers
     val speedAndStrideStats = remember(validBreadcrumbs.size, breadcrumbConfig.colorMode) {
         MapLayerDrawers.computeSpeedAndStrideStats(validBreadcrumbs, breadcrumbConfig.colorMode)
     }
@@ -211,97 +226,15 @@ fun MapScreen(
         MapLayerDrawers.computeStationaryStops(validBreadcrumbs, breadcrumbConfig.showStationaryStops)
     }
 
-    val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-
-    val wpLayoutCache = remember(
-        route,
-        mapConfig.showWaypoints,
-        mapConfig.showWaypointNames,
-        mapConfig.showWaypointHeights,
-        mapConfig.showWaypointTimes,
-        waypointArrivalTimes
-    ) {
-        if (route == null || !mapConfig.showWaypoints) emptyMap()
-        else {
-            val legMap = mutableMapOf<Waypoint, MutableList<Leg>>()
-            route.legs.forEach { leg ->
-                legMap.getOrPut(leg.start) { mutableListOf() }.add(leg)
-                legMap.getOrPut(leg.target) { mutableListOf() }.add(leg)
-            }
-
-            route.waypoints.associateWith { wp ->
-                val connectedLegs = legMap[wp] ?: emptyList()
-                var normalX = 0f
-                var normalY = -1f
-
-                if (connectedLegs.isNotEmpty()) {
-                    var sumDx = 0.0
-                    var sumDy = 0.0
-                    connectedLegs.forEach { leg ->
-                        val other = if (leg.start == wp) leg.target else leg.start
-                        val dx = other.x - wp.x
-                        val dy = other.y - wp.y
-                        val len = hypot(dx, dy)
-                        if (len > 0.1) {
-                            sumDx += dx / len
-                            sumDy += dy / len
-                        }
-                    }
-                    val sumLen = hypot(sumDx, sumDy)
-                    if (sumLen > 0.01) {
-                        normalX = (-sumDx / sumLen).toFloat()
-                        normalY = (-sumDy / sumLen).toFloat()
-                    } else {
-                        val firstLeg = connectedLegs.first()
-                        val other = if (firstLeg.start == wp) firstLeg.target else firstLeg.start
-                        val dx = other.x - wp.x
-                        val dy = other.y - wp.y
-                        val len = hypot(dx, dy)
-                        if (len > 0.1) {
-                            normalX = -(dy / len).toFloat()
-                            normalY = (dx / len).toFloat()
-                        }
-                    }
-                }
-
-                val wpKey = "${wp.x.toInt()}_${wp.y.toInt()}"
-                val arrivalMs = waypointArrivalTimes[wpKey]
-                val timeStr = if (mapConfig.showWaypointTimes && arrivalMs != null) {
-                    timeFormatter.format(Date(arrivalMs))
-                } else null
-
-                val baseText = when {
-                    mapConfig.showWaypointNames && mapConfig.showWaypointHeights -> "${wp.name} (%.0fm)".format(wp.altitude)
-                    mapConfig.showWaypointNames -> wp.name
-                    mapConfig.showWaypointHeights -> "%.0fm".format(wp.altitude)
-                    else -> ""
-                }
-
-                val fullText = when {
-                    baseText.isNotEmpty() && timeStr != null -> "$baseText  $timeStr"
-                    baseText.isNotEmpty() -> baseText
-                    timeStr != null -> timeStr
-                    else -> ""
-                }
-
-                if (fullText.isEmpty()) {
-                    null
-                } else {
-                    val textResult = textMeasurer.measure(
-                        text = fullText,
-                        style = TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    )
-                    Pair(Pair(normalX, normalY), textResult)
-                }
-            }.filterValues { it != null }.mapValues { it.value!! }
-        }
-    }
-
     Box(
         modifier = modifier
             .fillMaxSize()
             .clip(RoundedCornerShape(12.dp))
             .background(Color(0xFF0A0F1A))
+            .onSizeChanged { size ->
+                canvasWidthPx = size.width.toFloat()
+                canvasHeightPx = size.height.toFloat()
+            }
             .pointerInput(Unit) {
                 detectTransformGestures { centroid, pan, zoom, _ ->
                     val oldZoomScale = zoomScale
@@ -317,7 +250,9 @@ fun MapScreen(
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            if (OsmTileManager.tileCacheVersion.intValue < 0) return@Canvas
+            // Subscribes to tile arrival notifications and bounds changes
+            val activeTileVersion = tileCacheVersion
+            val activeBoundsVersion = routeBoundsVersion
 
             val camera = MapCamera(
                 widthPx = size.width,
@@ -336,8 +271,10 @@ fun MapScreen(
                 )
             )
 
-            // 1. Draw OSM Offline Background Tiles
+            // 1. Draw OSM Offline Background Tiles (with optional 1px overdraw)
             if (mapConfig.showOsmBackground) {
+                val allowNetwork = !(mapConfig.offlineDuringHike && isTracking)
+
                 drawOsmTilesLayer(
                     camera = camera,
                     context = context,
@@ -345,11 +282,12 @@ fun MapScreen(
                     sharedPolyMatrix = sharedPolyMatrix,
                     sharedSrcPoly = sharedSrcPoly,
                     sharedDstPoly = sharedDstPoly,
-                    hideTileSeams = mapConfig.hideOsmTileSeams // <-- Passed here
+                    hideTileSeams = mapConfig.hideOsmTileSeams,
+                    allowNetwork = allowNetwork
                 )
             }
 
-            // 2. Draw Metric Gridlines
+            // 2. Draw Guaranteed Metric Gridlines (>=2 in one direction, >=1 in the other)
             drawGridlinesLayer(
                 camera = camera,
                 textMeasurer = textMeasurer,
@@ -357,16 +295,18 @@ fun MapScreen(
                 show100mGrid = show100mGrid
             )
 
-            // 3. Draw Route Lines
+            // 3. Draw Route Segments
             if (route != null) {
                 drawRouteLegsLayer(
                     camera = camera,
                     legs = route.legs,
-                    activeLeg = activeLeg
+                    activeLeg = activeLeg,
+                    defaultColor = Color(mapConfig.routeLegColor),
+                    baseStrokeWidth = mapConfig.routeLegWidthDp
                 )
             }
 
-// 4. Draw Waypoint Markers & Labels
+            // 4. Draw Waypoint Markers & Labels (with combined badges for repeat waypoints)
             if (mapConfig.showWaypoints && route != null) {
                 drawWaypointsLayer(
                     camera = camera,
@@ -595,7 +535,7 @@ fun MapScreen(
                     val firstWp = route.waypoints.first()
                     CoordinateUtils.metricToLatLon(firstWp.x, firstWp.y)
                 } else {
-                    Pair(53.3, -7.9) // Default central Ireland location
+                    Pair(53.3, -7.9)
                 }
 
                 val targetTimestamp = if (isPlaybackActive && playbackTimestampMs > 0L) {
@@ -666,8 +606,7 @@ fun MapScreen(
             }
         }
 
-        // --- LOWER RIGHT CORNER: Red Tracking Button & Rectangle Fit View ---
-// --- LOWER RIGHT CORNER: Mode-Aware Action Button & Fit View ---
+        // --- LOWER RIGHT CORNER: Mode-Aware Action Button & Fit View ---
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -680,13 +619,13 @@ fun MapScreen(
                 shape = CircleShape,
                 color = when {
                     isTracking -> Color(0xFFDC2626) // Red square for Stop
-                    appState == com.example.irishhike.hike.AppState.ROUTE_SELECTED -> Color(0xFF059669) // Green for Start Hike
+                    appState == AppState.ROUTE_SELECTED -> Color(0xFF059669) // Green for Start Hike
                     else -> Color(0xFFEF4444) // Red dot for Record Free Track
                 },
                 border = BorderStroke(
                     2.dp,
                     if (isTracking) Color.White
-                    else if (appState == com.example.irishhike.hike.AppState.ROUTE_SELECTED) Color(0xFF34D399)
+                    else if (appState == AppState.ROUTE_SELECTED) Color(0xFF34D399)
                     else Color(0xFF991B1B)
                 ),
                 shadowElevation = 6.dp,
@@ -694,15 +633,12 @@ fun MapScreen(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     if (isTracking) {
-                        // Stop recording square
                         Canvas(modifier = Modifier.size(17.dp)) {
                             drawRect(color = Color.White)
                         }
-                    } else if (appState == com.example.irishhike.hike.AppState.ROUTE_SELECTED) {
-                        // Play / Start Hike triangle
+                    } else if (appState == AppState.ROUTE_SELECTED) {
                         Text("▶", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     } else {
-                        // Record dot
                         Canvas(modifier = Modifier.size(19.dp)) {
                             drawCircle(color = Color.White)
                         }
@@ -744,7 +680,7 @@ fun MapScreen(
         // Settings Dialog
         if (showSettingsDialog) {
             var selectedTabIndex by remember { mutableIntStateOf(com.example.irishhike.repository.HikeRepository.loadSettingsTab()) }
-            val tabs = listOf("Map", "Breadcrumbs", "Audio", "Navigation", "Advanced")
+            val tabs = listOf("Map", "Waypoints", "Breadcrumbs", "Audio", "Navigation", "Advanced")
 
             AlertDialog(
                 onDismissRequest = { showSettingsDialog = false },
@@ -779,15 +715,16 @@ fun MapScreen(
                     ) {
                         when (selectedTabIndex) {
                             0 -> MapSettingsTab(mapConfig, onUpdateMapConfig)
-                            1 -> BreadcrumbsSettingsTab(breadcrumbConfig, onUpdateBreadcrumbConfig)
-                            2 -> AudioSettingsTab(hikeConfig, onUpdateHikeConfig)
-                            3 -> NavigationSettingsTab(
+                            1 -> WaypointsSettingsTab(mapConfig, onUpdateMapConfig) // <-- New Tab
+                            2 -> BreadcrumbsSettingsTab(breadcrumbConfig, onUpdateBreadcrumbConfig)
+                            3 -> AudioSettingsTab(hikeConfig, onUpdateHikeConfig)
+                            4 -> NavigationSettingsTab(
                                 hikeConfig = hikeConfig,
                                 onUpdateHikeConfig = onUpdateHikeConfig,
                                 currentIntervalMs = mapConfig.gpsPollingIntervalMs,
                                 onIntervalSelected = onIntervalSelected
                             )
-                            4 -> AdvancedSettingsTab(
+                            5 -> AdvancedSettingsTab(
                                 mapConfig = mapConfig,
                                 onUpdateMapConfig = onUpdateMapConfig,
                                 hikeConfig = hikeConfig,
@@ -816,28 +753,24 @@ private fun SundialWidget(
 ) {
     Surface(
         shape = CircleShape,
-        color = Color(0xFF0F172A).copy(alpha = 0.93f),
+        color = Color(0xFF0F172A).copy(alpha = 0.94f),
         border = BorderStroke(1.5.dp, if (sunPosition.isAboveHorizon) Color(0xFFFBBF24) else Color(0xFF475569)),
         shadowElevation = 6.dp,
-        modifier = modifier.size(64.dp)
+        modifier = modifier.size(76.dp)
     ) {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.size(56.dp)) {
+            Canvas(modifier = Modifier.size(66.dp)) {
                 val cx = size.width / 2f
                 val cy = size.height / 2f
                 val r = size.width / 2f - 7f
 
-                val relativeAzimuth = if (isLegView && legBearingDeg != null) {
-                    sunPosition.azimuthDeg - legBearingDeg
-                } else {
-                    sunPosition.azimuthDeg
-                }
-                val sunRad = Math.toRadians(relativeAzimuth)
+                // Dial rotation: 0° when North-Up; rotates by -legBearing when in Leg View
+                val dialRotationDeg = if (isLegView && legBearingDeg != null) -legBearingDeg.toFloat() else 0f
 
-                // Background horizon disk
+                // 1. Horizon Rim
                 drawCircle(color = Color(0xFF1E293B), radius = r, center = Offset(cx, cy))
                 drawCircle(
                     color = Color(0xFF334155),
@@ -846,106 +779,131 @@ private fun SundialWidget(
                     style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f)
                 )
 
-                if (!isLegView) {
-                    // --- Normal Map Mode: Hybrid Solar Compass Rose ---
-                    val tickLen = 4f
-                    drawLine(Color(0xFF38BDF8), Offset(cx, cy - r), Offset(cx, cy - r + tickLen), strokeWidth = 2f) // N (Cyan)
-                    drawLine(Color(0xFF64748B), Offset(cx, cy + r - tickLen), Offset(cx, cy + r), strokeWidth = 1.5f) // S
-                    drawLine(Color(0xFF64748B), Offset(cx + r - tickLen, cy), Offset(cx + r, cy), strokeWidth = 1.5f) // E
-                    drawLine(Color(0xFF64748B), Offset(cx - r, cy), Offset(cx - r + tickLen, cy), strokeWidth = 1.5f) // W
+                // 2. North Pointer on Dial Rim (Points to True North)
+                val northRad = Math.toRadians(dialRotationDeg.toDouble())
+                val nTipX = cx + (r * sin(northRad)).toFloat()
+                val nTipY = cy - (r * cos(northRad)).toFloat()
+                val nBaseX = cx + ((r - 5f) * sin(northRad)).toFloat()
+                val nBaseY = cy - ((r - 5f) * cos(northRad)).toFloat()
+                drawLine(
+                    color = Color(0xFF38BDF8),
+                    start = Offset(nBaseX, nBaseY),
+                    end = Offset(nTipX, nTipY),
+                    strokeWidth = 2.5f
+                )
 
-                    // Target Waypoint Gold Arrow if leg is active
-                    if (legBearingDeg != null) {
-                        val legRad = Math.toRadians(legBearingDeg)
-                        val arrowX = cx + (r * 0.85f * sin(legRad)).toFloat()
-                        val arrowY = cy - (r * 0.85f * cos(legRad)).toFloat()
-                        drawLine(
-                            color = Color(0xFFFFD700),
-                            start = Offset(cx, cy),
-                            end = Offset(arrowX, arrowY),
-                            strokeWidth = 2.5f,
-                            cap = androidx.compose.ui.graphics.StrokeCap.Round
-                        )
-                        drawCircle(color = Color(0xFFFFD700), radius = 3f, center = Offset(arrowX, arrowY))
-                    }
-                } else {
-                    // --- Leg View Mode: Hiker Sight-Line Gauge ---
-                    // 12 o'clock Ahead direction marker
-                    drawLine(Color(0xFFFFD700), Offset(cx, cy - r), Offset(cx, cy - r + 5f), strokeWidth = 2.5f)
+                // 3. Draw Southern Arc across the bottom (East -> South -> West)
+                // East (Sunrise) is at Azimuth ~90° (Right); West (Sunset) is at Azimuth ~270° (Left)
+                val srRad = Math.toRadians(sunPosition.sunriseAzimuthDeg + dialRotationDeg)
+                val ssRad = Math.toRadians(sunPosition.sunsetAzimuthDeg + dialRotationDeg)
+
+                // Solar noon sits due South (180° + dialRotation)
+                val noonRad = Math.toRadians(180.0 + dialRotationDeg)
+                val noonElev = sunPosition.elevationDeg.coerceIn(12.0, 65.0)
+                val noonDist = (r * (1.0 - (noonElev / 90.0))).toFloat()
+
+                val srX = cx + (r * sin(srRad)).toFloat()
+                val srY = cy - (r * cos(srRad)).toFloat()
+                val ssX = cx + (r * sin(ssRad)).toFloat()
+                val ssY = cy - (r * cos(ssRad)).toFloat()
+                val noonX = cx + (noonDist * sin(noonRad)).toFloat()
+                val noonY = cy - (noonDist * cos(noonRad)).toFloat()
+
+                // Dashed Southern trajectory arc
+                val arcPath = Path().apply {
+                    moveTo(srX, srY)
+                    quadraticBezierTo(noonX, noonY, ssX, ssY)
                 }
+                drawPath(
+                    path = arcPath,
+                    color = Color(0xFFFBBF24).copy(alpha = 0.35f),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(
+                        width = 1.8f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f)
+                    )
+                )
 
-                // Render Sunset & Sunrise Markers on the horizon ring
-                if (sunPosition.sunsetFormatted.isNotEmpty()) {
-                    val relSunsetAz = if (isLegView && legBearingDeg != null) {
-                        sunPosition.sunsetAzimuthDeg - legBearingDeg
-                    } else {
-                        sunPosition.sunsetAzimuthDeg
-                    }
-                    val sunsetRad = Math.toRadians(relSunsetAz)
-                    val ssX = cx + (r * sin(sunsetRad)).toFloat()
-                    val ssY = cy - (r * cos(sunsetRad)).toFloat()
-                    drawCircle(color = Color(0xFFF59E0B), radius = 3f, center = Offset(ssX, ssY))
-                }
+                // Small start/end tick marks along the horizon
+                drawCircle(color = Color(0xFF38BDF8), radius = 2.0f, center = Offset(srX, srY))
+                drawCircle(color = Color(0xFFF59E0B), radius = 2.0f, center = Offset(ssX, ssY))
 
-                if (sunPosition.sunriseFormatted.isNotEmpty()) {
-                    val relSunriseAz = if (isLegView && legBearingDeg != null) {
-                        sunPosition.sunriseAzimuthDeg - legBearingDeg
-                    } else {
-                        sunPosition.sunriseAzimuthDeg
-                    }
-                    val srRad = Math.toRadians(relSunriseAz)
-                    val srX = cx + (r * sin(srRad)).toFloat()
-                    val srY = cy - (r * cos(srRad)).toFloat()
-                    drawCircle(color = Color(0xFF38BDF8), radius = 2.5f, center = Offset(srX, srY))
-                }
-
+                // 4. Draw the ONLY Sun Icon
                 if (sunPosition.isAboveHorizon) {
-                    // Sun distance from hiker: 0 at zenith (90° overhead), r at horizon (0°)
+                    val relativeSunAz = sunPosition.azimuthDeg + dialRotationDeg
+                    val sunRad = Math.toRadians(relativeSunAz)
+
+                    // Distance from center: 0 when overhead (zenith), r at the horizon rim (0° elevation)
                     val sunDistance = (r * (1.0 - (sunPosition.elevationDeg / 90.0).coerceIn(0.0, 1.0))).toFloat()
                     val sunX = cx + (sunDistance * sin(sunRad)).toFloat()
                     val sunY = cy - (sunDistance * cos(sunRad)).toFloat()
 
-                    // Faint ray from hiker to sun
+                    // Faint shadow/ray line connecting sun to hiker
                     drawLine(
-                        color = Color(0x55FBBF24),
+                        color = Color(0x33FBBF24),
                         start = Offset(cx, cy),
                         end = Offset(sunX, sunY),
-                        strokeWidth = 1.5f
+                        strokeWidth = 1.2f
                     )
 
-                    // Glowing Sun dot
-                    drawCircle(color = Color(0x44FBBF24), radius = 6f, center = Offset(sunX, sunY))
-                    drawCircle(color = Color(0xFFFBBF24), radius = 3.5f, center = Offset(sunX, sunY))
-                    drawCircle(color = Color(0xFFFFFBEB), radius = 1.5f, center = Offset(sunX, sunY))
+                    // Sun Corona & Glowing Core
+                    val sunRadius = 4.0f
+                    drawCircle(color = Color(0x44FBBF24), radius = sunRadius + 3.5f, center = Offset(sunX, sunY))
+                    drawCircle(color = Color(0xFFFBBF24), radius = sunRadius, center = Offset(sunX, sunY))
+                    drawCircle(color = Color(0xFFFFFBEB), radius = sunRadius * 0.45f, center = Offset(sunX, sunY))
+
+                    // 4 miniature radial rays ☀️
+                    for (i in 0 until 4) {
+                        val rayAngle = Math.toRadians(i * 45.0)
+                        val r1 = sunRadius + 1.2f
+                        val r2 = sunRadius + 3.5f
+                        drawLine(
+                            color = Color(0xFFFBBF24),
+                            start = Offset(sunX + (r1 * cos(rayAngle)).toFloat(), sunY + (r1 * sin(rayAngle)).toFloat()),
+                            end = Offset(sunX + (r2 * cos(rayAngle)).toFloat(), sunY + (r2 * sin(rayAngle)).toFloat()),
+                            strokeWidth = 1.0f
+                        )
+                    }
                 } else {
-                    // Moon / Night indicator
-                    val moonX = cx + (r * sin(sunRad)).toFloat()
-                    val moonY = cy - (r * cos(sunRad)).toFloat()
-                    drawCircle(color = Color(0xFF94A3B8), radius = 3f, center = Offset(moonX, moonY))
+                    // At night: single subtle moon dot
+                    val relativeSunAz = sunPosition.azimuthDeg + dialRotationDeg
+                    val moonRad = Math.toRadians(relativeSunAz)
+                    val moonX = cx + (r * sin(moonRad)).toFloat()
+                    val moonY = cy - (r * cos(moonRad)).toFloat()
+                    drawCircle(color = Color(0xFF94A3B8), radius = 2.5f, center = Offset(moonX, moonY))
                 }
 
-                // Hiker at center (white dot with subtle halo)
-                drawCircle(color = Color(0x66FFFFFF), radius = 4.5f, center = Offset(cx, cy))
-                drawCircle(color = Color.White, radius = 2.5f, center = Offset(cx, cy))
+                // Center Hiker Landmark (subtle white marker)
+                drawCircle(color = Color(0x55FFFFFF), radius = 3.5f, center = Offset(cx, cy))
+                drawCircle(color = Color.White, radius = 2.0f, center = Offset(cx, cy))
             }
 
-            // Sunrise (East / Left)
-            if (sunPosition.sunriseFormatted.isNotEmpty()) {
-                Text(
-                    text = sunPosition.sunriseFormatted,
-                    style = TextStyle(
-                        color = Color(0xFF94A3B8),
-                        fontSize = 7.sp,
-                        fontWeight = FontWeight.Medium,
-                        fontFamily = FontFamily.Monospace
-                    ),
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .padding(start = 2.dp)
-                )
+            // --- Labels ---
+
+            // Top: Remaining Daylight Hours
+            val topText = if (sunPosition.isAboveHorizon) {
+                if (sunPosition.remainingDaylightText.isNotEmpty()) {
+                    "☀️ ${sunPosition.remainingDaylightText}"
+                } else {
+                    "☀️ %.0f°".format(sunPosition.elevationDeg)
+                }
+            } else {
+                "Dusk"
             }
 
-            // Sunset (West / Right)
+            Text(
+                text = topText,
+                style = TextStyle(
+                    color = if (sunPosition.isAboveHorizon) Color(0xFFFBBF24) else Color(0xFF94A3B8),
+                    fontSize = 7.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                ),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 3.dp)
+            )
+
+            // West (Left): Sunset Time
             if (sunPosition.sunsetFormatted.isNotEmpty()) {
                 Text(
                     text = sunPosition.sunsetFormatted,
@@ -956,34 +914,26 @@ private fun SundialWidget(
                         fontFamily = FontFamily.Monospace
                     ),
                     modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 2.dp)
+                )
+            }
+
+            // East (Right): Sunrise Time
+            if (sunPosition.sunriseFormatted.isNotEmpty()) {
+                Text(
+                    text = sunPosition.sunriseFormatted,
+                    style = TextStyle(
+                        color = Color(0xFF94A3B8),
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.Monospace
+                    ),
+                    modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 2.dp)
                 )
             }
-
-            // Bottom status: remaining daylight or elevation
-            val bottomText = if (sunPosition.isAboveHorizon) {
-                if (sunPosition.remainingDaylightText.isNotEmpty()) {
-                    sunPosition.remainingDaylightText
-                } else {
-                    "%.0f°".format(sunPosition.elevationDeg)
-                }
-            } else {
-                "Dusk"
-            }
-
-            Text(
-                text = bottomText,
-                style = TextStyle(
-                    color = if (sunPosition.isAboveHorizon) Color(0xFFFBBF24) else Color(0xFF94A3B8),
-                    fontSize = 7.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                ),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 2.dp)
-            )
         }
     }
 }
@@ -1092,18 +1042,6 @@ private fun CompassRoseButton(
     }
 }
 
-private fun formatGridLabel(coordMeters: Int, power: Int): String {
-    val localMeters = (coordMeters % 100000).let { if (it < 0) it + 100000 else it }
-    return when (power) {
-        0 -> String.format(Locale.US, "%05d", localMeters)
-        1 -> String.format(Locale.US, "%04d", localMeters / 10)
-        2 -> String.format(Locale.US, "%03d", localMeters / 100)
-        3 -> String.format(Locale.US, "%02d", (localMeters / 1000) % 100)
-        4 -> String.format(Locale.US, "%d0", (localMeters / 10000) % 10)
-        else -> String.format(Locale.US, "%d", coordMeters / 1000)
-    }
-}
-
 @Composable
 private fun MapSettingsTab(
     mapConfig: MapConfig,
@@ -1131,66 +1069,6 @@ private fun MapSettingsTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Show Waypoints", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text("Display waypoint markers on the map", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Switch(
-                checked = mapConfig.showWaypoints,
-                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypoints = it) } }
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Waypoint Names", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text("Display names over route waypoints", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Switch(
-                checked = mapConfig.showWaypointNames,
-                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypointNames = it) } }
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Waypoint Heights", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text("Display altitudes over route waypoints", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Switch(
-                checked = mapConfig.showWaypointHeights,
-                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypointHeights = it) } }
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Waypoint Arrival Times", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text("Display arrival time (HH:mm) for reached/passed waypoints", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Switch(
-                checked = mapConfig.showWaypointTimes,
-                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypointTimes = it) } }
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
                 Text("Sun Dial Indicator", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                 Text("Display solar azimuth & shadow widget during navigation", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -1207,7 +1085,7 @@ private fun MapSettingsTab(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("Major Gridlines", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                Text("Adaptive decade lines with labels (max 5 per axis)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Adaptive lines with labels (guaranteed >= 2 in one axis, >= 1 in other)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Switch(
                 checked = mapConfig.show1kmGrid,
@@ -1247,6 +1125,133 @@ private fun MapSettingsTab(
     }
 }
 
+@Composable
+private fun WaypointsSettingsTab(
+    mapConfig: MapConfig,
+    onUpdateMapConfig: ((MapConfig) -> MapConfig) -> Unit
+) {
+    // High-visibility palette suited for topographic hillwalking maps
+    val legColorPalette = listOf(
+        0xFF38BDF8 to "Cyan",      // Default Sky Blue
+        0xFFF43F5E to "Rose",      // High-Vis Pink/Red
+        0xFFF97316 to "Orange",    // Safety Orange
+        0xFF10B981 to "Emerald",   // Trail Green
+        0xFFA855F7 to "Purple",    // Vivid Purple
+        0xFFFACC15 to "Yellow"     // Signal Yellow
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Show Waypoints", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Display waypoint markers on the map", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = mapConfig.showWaypoints,
+                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypoints = it) } }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Waypoint Names", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Display names beside route waypoints", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = mapConfig.showWaypointNames,
+                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypointNames = it) } }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Waypoint Heights", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Display altitudes over route waypoints", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = mapConfig.showWaypointHeights,
+                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypointHeights = it) } }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Waypoint Arrival Times", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Display arrival time (HH:mm) for reached/passed waypoints", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = mapConfig.showWaypointTimes,
+                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(showWaypointTimes = it) } }
+            )
+        }
+
+        // Leg Stroke Width Slider
+        Column {
+            Text(
+                text = "Leg Line Width: %.1f dp".format(mapConfig.routeLegWidthDp),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Slider(
+                value = mapConfig.routeLegWidthDp,
+                onValueChange = { newWidth -> onUpdateMapConfig { cfg -> cfg.copy(routeLegWidthDp = newWidth) } },
+                valueRange = 1.5f..7.0f,
+                steps = 10
+            )
+        }
+
+        // Leg Line Color Palette
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Leg Line Colour",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                legColorPalette.forEach { (colorLong, label) ->
+                    val isSelected = mapConfig.routeLegColor == colorLong
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onUpdateMapConfig { cfg -> cfg.copy(routeLegColor = colorLong) } },
+                        label = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color(colorLong),
+                                    modifier = Modifier.size(12.dp)
+                                ) {}
+                                Text(label, fontSize = 11.sp)
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
 @Composable
 private fun BreadcrumbsSettingsTab(
     breadcrumbConfig: BreadcrumbConfig,
@@ -1368,7 +1373,6 @@ private fun AudioSettingsTab(
     onUpdateHikeConfig: ((HikeConfig) -> HikeConfig) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Master switch is first
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1384,7 +1388,6 @@ private fun AudioSettingsTab(
             )
         }
 
-        // Vertically stacked presets so full descriptions fit without horizontal truncation
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Navigation & Terrain Profile", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
             Text("Choose a preset tuned for your terrain", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1656,6 +1659,81 @@ private fun AdvancedSettingsTab(
             )
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Offline Mode During Hike", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text("Shuts off live internet downloads while hiking to eliminate network hangs and save battery", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = mapConfig.offlineDuringHike,
+                onCheckedChange = { onUpdateMapConfig { cfg -> cfg.copy(offlineDuringHike = it) } }
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "Max Pre-Download Detail: Zoom %d".format(mapConfig.maxDownloadZoom),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Higher zoom includes smaller tracks and contour lines, but increases download time and storage.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    //13 to "Z13 (~5m)",
+                    14 to "Z14 (Std)",
+                    15 to "Z15 (High)",
+                    16 to "Z16 (V High)",
+                    17 to "Z17 (Max)"
+                ).forEach { (zoom, label) ->
+                    FilterChip(
+                        selected = mapConfig.maxDownloadZoom == zoom,
+                        onClick = { onUpdateMapConfig { it.copy(maxDownloadZoom = zoom) } },
+                        label = { Text(label, fontSize = 10.5.sp) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "Max Offline Route Area: %.0f km²".format(mapConfig.maxRouteDownloadAreaSqKm),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Limits corridor downloads. Exceeding this area by 4× drops the detail level by one zoom step.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(25.0, 50.0, 100.0, 200.0).forEach { area ->
+                    FilterChip(
+                        selected = mapConfig.maxRouteDownloadAreaSqKm == area,
+                        onClick = { onUpdateMapConfig { it.copy(maxRouteDownloadAreaSqKm = area) } },
+                        label = { Text("%.0f km²".format(area), fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(10.dp))
 
         Button(
@@ -1666,29 +1744,4 @@ private fun AdvancedSettingsTab(
             Text("Reset All Settings to Default", color = Color.White, fontWeight = FontWeight.Bold)
         }
     }
-}
-
-private fun getBreadcrumbSpeed(index: Int, list: List<Breadcrumb>): Double {
-    val bc = list[index]
-    val ekfSpeed = bc.ekfState?.speedMps?.value ?: 0.0
-    if (ekfSpeed > 0.05) return ekfSpeed
-
-    if (index > 0) {
-        val prev = list[index - 1]
-        val dist = CoordinateUtils.getDistance(prev.location, bc.location)
-        val dt = (bc.timestampMs - prev.timestampMs) / 1000.0
-        if (dt > 0.1) return (dist / dt)
-    }
-    if (index < list.size - 1) {
-        val next = list[index + 1]
-        val dist = CoordinateUtils.getDistance(bc.location, next.location)
-        val dt = (next.timestampMs - bc.timestampMs) / 1000.0
-        if (dt > 0.1) return (dist / dt)
-    }
-    return ekfSpeed
-}
-
-private fun getBreadcrumbStride(index: Int, list: List<Breadcrumb>): Double {
-    val bc = list[index]
-    return bc.ekfState?.strideLengthMeters?.value ?: 0.75
 }

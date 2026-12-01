@@ -132,8 +132,15 @@ fun WaypointViewScreen(
                             maxLines = 1
                         )
                         val totalKm = (route?.totalLengthMeters ?: 0.0) / 1000.0
+                        val totalAscent = route?.totalAscentMeters ?: 0.0
+                        val estTime = route?.formattedEstimatedTime(
+                            paceMinPerKm = hikeConfig.paceMinPerKm,
+                            ascentMinPer10m = hikeConfig.ascentMinPer10m
+                        ) ?: ""
+                        val timeSuffix = if (estTime.isNotEmpty()) " • ⏱ $estTime" else ""
+
                         Text(
-                            text = "${routeStops.size} Stops • %.2f km".format(totalKm),
+                            text = "%.2f km • ▲ %.0fm$timeSuffix".format(totalKm, totalAscent),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF9FB3C8)
                         )

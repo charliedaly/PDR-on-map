@@ -23,7 +23,7 @@ import com.example.irishhike.telemetry.TelemetryRecorder
 import com.example.irishhike.util.HikerTrackExporter
 import com.example.irishhike.util.OsmTileManager
 import com.example.irishhike.util.RouteParser
-import com.example.irishhike.util.TileDownloadManifest
+//import com.example.irishhike.util.TileDownloadManifest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -162,9 +162,14 @@ class HikeViewModel : ViewModel() {
     private fun autoFetchRouteTilesInBackground(context: Context, route: Route) {
         if (route.waypoints.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            if (!TileDownloadManifest.isRouteDownloaded(context, route.name)) {
-                OsmTileManager.downloadRouteAreaTiles(context, route)
-            }
+            val budgetArea = mapConfig.value.maxRouteDownloadAreaSqKm
+            val userMaxZoom = mapConfig.value.maxDownloadZoom
+            OsmTileManager.downloadRouteAreaTiles(
+                context = context,
+                route = route,
+                maxAreaSqKm = budgetArea,
+                baseMaxZoom = userMaxZoom // Respects user's chosen max zoom
+            )
         }
     }
 
@@ -377,6 +382,27 @@ class HikeViewModel : ViewModel() {
         HikeRepository.trackPlaybackEngine.stop()
         HikeRepository.trackPlaybackEngine.loadEvents(emptyList())
         _breadcrumbs.value = emptyList()
+    }
+
+    // Map Viewport Center Tracking
+    private val _currentMapCenter = MutableStateFlow(Location(200000.0, 250000.0, 100.0))
+    val currentMapCenter: StateFlow<Location> = _currentMapCenter.asStateFlow()
+
+    fun setMapCenter(location: Location) {
+        _currentMapCenter.value = location
+    }
+
+    fun saveStartPointMethod(method: com.example.irishhike.ui.StartPointMethod) {
+        HikeRepository.saveStartPointMethod(method.name)
+    }
+
+    fun getStartPointMethod(): com.example.irishhike.ui.StartPointMethod {
+        val name = HikeRepository.getStartPointMethod()
+        return try {
+            com.example.irishhike.ui.StartPointMethod.valueOf(name)
+        } catch (_: Exception) {
+            com.example.irishhike.ui.StartPointMethod.MAP_PICKER
+        }
     }
 
     fun resetAllSettings(context: Context) {

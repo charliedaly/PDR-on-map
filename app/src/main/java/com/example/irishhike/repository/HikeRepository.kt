@@ -376,6 +376,14 @@ object HikeRepository {
         return breadcrumbHistory.toList()
     }
 
+    fun saveStartPointMethod(methodName: String) {
+        appPreferences?.saveStartPointMethod(methodName)
+    }
+
+    fun getStartPointMethod(): String {
+        return appPreferences?.loadStartPointMethod() ?: "MAP_PICKER"
+    }
+
     fun resetAllSettings(context: Context) {
         appPreferences?.resetAllSettingsToDefaults()
         _mapConfig.value = appPreferences?.loadMapConfig() ?: MapConfig()
